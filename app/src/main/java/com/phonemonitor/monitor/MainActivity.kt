@@ -855,7 +855,12 @@ class MainActivity : AppCompatActivity() {
     private fun runPtpProbe() {
         val progress = AlertDialog.Builder(this)
             .setTitle(R.string.btn_ptp_probe)
-            .setMessage("正在与相机通讯…\n请保持 Type-C 连接；若弹出 USB 权限请允许。")
+            .setMessage(
+                "正在与相机通讯…\n\n" +
+                    "前提：相机 USB 连接模式=电脑遥控(PC Remote)、\n" +
+                    "关闭 Creators'/Imaging Edge、相机开机亮屏、\n" +
+                    "使用数据线；弹出 USB 权限时请允许。",
+            )
             .setCancelable(false)
             .create()
         progress.show()

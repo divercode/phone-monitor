@@ -17,7 +17,8 @@ class PtpTransport(
     private val endpointIn: UsbEndpoint,
     private val endpointOut: UsbEndpoint,
 ) {
-    private var transactionId = 0
+    /** PTP 事务 ID 从 0 开始（ISO 15740：OpenSession 用 0，之后递增） */
+    private var transactionId = -1
 
     fun transaction(
         code: Int,
