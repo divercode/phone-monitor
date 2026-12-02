@@ -5,7 +5,7 @@
 
 ## 当前版本
 
-- **v0.9.0（versionCode 13）**：新增 Type-C PTP 协议诊断（实验）——确认相机「电脑遥控」模式的协议栈可用性
+- **v0.10.0（versionCode 15）**：新增**索尼 Type-C PTP 实时取景输入**（相机 USB 模式 = 电脑遥控，带 S-Log3，一根线不用采集卡）——设置 → 输入源 → 索尼 Type-C PTP（实验，待真机验证）
 - **发版规则：每次更新必须同时递增 `versionCode` 与 `versionName`**，见
   [docs/RELEASING.md](docs/RELEASING.md)；App 内「设置」底部可看到当前版本
 - 直接下载最新包：GitHub Release `apk-latest`（公开，无需登录）
@@ -113,7 +113,7 @@ gradle testDebugUnitTest
 
 1. 接入方式（只保留能出 Log 的方案，见下节）：
    - **HDMI 采集卡（当前可用）**：相机 HDMI 分辨率设 1080p、关闭 HDMI 信息显示、画面风格选 **S-Log3**
-   - **Type-C PTP/PC Remote（M4 待实现）**：一根线看 Log，尚未完成
+   - **Type-C PTP/PC Remote（v0.10 实验）**：一根线看 Log；设置 → 输入源 → 索尼 Type-C PTP
 2. 插上后 App 顶部状态变绿字「UVC 已连接 1920x1080」
 3. **先验证管线**：导入 `samples/identity-17.cube`（恒等 LUT），画面应与不开 LUT 完全一致
 4. 再导入正式 LUT：索尼官方 S-Log3→Rec.709 还原 LUT（下载地址见 `samples/README.md`）
@@ -145,10 +145,12 @@ PTP 的私有扩展）：相机保持完整拍摄状态，实时取景画面**�
 - 开源对照实现 [nredd/tethercam](https://github.com/nredd/tethercam)：USB-C + PTP + 相机
   「PC Remote」模式取流；实时取景分辨率由相机决定（a7 III 为 1024x680 @ ~15fps）
 
-**状态：尚未实现（M4）**。**可行性已逐条验证**（协议常量、Android API、风险对策）：
-见 [docs/PTP-FEASIBILITY.md](docs/PTP-FEASIBILITY.md)。实现要点：Android USB Host → PTP 会话
-→ 索尼 SDIO 握手（0x9201/0x9202）→ 等 0xD221 就绪 → `GET_OBJECT(0xFFFFC002)` 取 JPEG
-→ 解码上传为 GL 2D 纹理（现有 LUT/叠加全部复用）。
+**状态：v0.10.0 已实现（实验，待真机验证）**。用法：相机 `USB 连接模式 = 电脑遥控`，
+USB-C 线接手机 → App「设置 → 输入源 → 索尼 Type-C PTP」→ 允许 USB 权限。
+实现：Android USB Host → PTP 会话 → 索尼 SDIO 握手（0x9201 phase1/2 → 0x9202 → phase3）
+→ 循环 `GET_OBJECT(0xFFFFC002)` 取 JPEG → 解码画到渲染器的 SurfaceTexture（LUT/峰值/斑马/
+网格/直方图全部复用）；断线自动重连，任何退出路径都 CloseSession 防相机卡死。
+协议细节见 [docs/PTP-FEASIBILITY.md](docs/PTP-FEASIBILITY.md)。
 代价：延迟高于 HDMI，取景分辨率/帧率由相机决定；收益：一根 Type-C 线看 S-Log3。
 
 ## LUT 管理
@@ -183,11 +185,11 @@ Type-C 下相机有两种模式，协议完全不同：
 
 | 相机 USB 模式 | 协议 | App 现状 |
 |---|---|---|
-| **电脑遥控 / PC Remote** | PTP（索尼 SDIO 扩展） | 只做了**协议诊断**（设置 → PTP 协议诊断），实时取景未实现（M4.2）→ 画面仍无信号 |
+| **电脑遥控 / PC Remote** | PTP（索尼 SDIO 扩展） | v0.10 起支持实时取景：设置 → 输入源 → **索尼 Type-C PTP** |
 | **USB 串流 / USB Streaming** | UVC | 属 UVC 输入，但该模式禁用 Picture Profile、无 S-Log3；本项目不推荐 |
 
-所以：**PC Remote 模式下显示"无信号"是预期行为**（PTP 取流还没写）。请先跑「设置 → PTP 协议诊断」，
-把弹窗里的日志或 `logcat -s PtpProbe` 发我，用来确认协议卡在哪一步，再继续实现取流。
+PC Remote 模式下若仍"无信号"：先确认输入源选的是「索尼 Type-C PTP」，再跑「设置 → PTP 协议诊断」
+（会自动暂停取流、试取一帧），把弹窗日志或 `logcat -s PtpProbe PtpCameraSource` 发我。
 
 诊断失败时按顺序检查：
 
@@ -280,8 +282,7 @@ python .tools\gen_sample_luts.py  # 重新生成 samples/ 下的示例 LUT（带
 - **M1（已完成，CI 编译通过）**：预览 + LUT + 峰值 + 斑马 + 网格 + 直方图
 - M2：录制（MediaCodec，烧录叠加）/ RTMP 推流
 - M3：波形图、伪色、LUT 强度滑杆、峰值颜色可选
-- M4：**索尼 PTP / PC Remote 输入（Type-C 或 Wi-Fi）**：实时取景带 Picture Profile（含 S-Log3），
-  即 Monitor+ 的同款机制；渲染层需要新增 2D 纹理输入路径
+- M4：**索尼 PTP / PC Remote 输入**：Type-C 实时取景已实现（v0.10，实验）；后续 Wi-Fi、相机控制
 
 ## 与 Monitor+ 的差异
 

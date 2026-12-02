@@ -1,6 +1,6 @@
 # 开发进度快照（交接给另一台开发机 / DSH）
 
-> 更新时间：2026-11-18 · 版本 **v0.9.0**（versionCode 13）
+> 更新时间：2026-12-02 · 版本 **v0.10.0**（versionCode 15）
 > 仓库：<https://github.com/divercode/phone-monitor>（public，默认分支 `main`）
 > 最近 CI：构建 + 单测通过，APK 自动发布到 Release `apk-latest`
 
@@ -23,7 +23,8 @@
 | 变形宽银幕 | ✅ | ×1.33 / ×2.0 |
 | 测试图案 | ✅ | 无采集卡时彩条，用于管线自检 |
 | 系统相机测试源 | ✅ | 可选开关：Camera2 预览 → 同一套 GL 渲染；含传感器旋转 + 左右镜像修正 |
-| Type-C PTP 协议诊断 | ✅ | 设置里可跑：发现设备→权限→OpenSession→GetDeviceInfo→SDIO 握手→读 0xD221，逐步显示响应码；**实时取景（M4.2）尚未实现** |
+| Type-C PTP 协议诊断 | ✅ | 设置里可跑：发现设备→权限→OpenSession→GetDeviceInfo→SDIO 握手→读 0xD221→试取一帧，逐步显示响应码 |
+| **索尼 Type-C PTP 实时取景** | 🧪 v0.10 | `ptp/PtpFrameSource`：GetObject(0xFFFFC002) → JPEG → 画到 SurfaceTexture，渲染层零改动；自动重连 + 严格 CloseSession；设置 → 输入源 三选一。**未真机验证** |
 | HUD / 设置界面 | ✅ | 状态灯 + 帧率 + 图标按钮 + 快捷开关条；v0.4 重做 |
 | 桌面图标 | ✅ | 自适应/圆形/单色，程序化生成 |
 | 低延迟模式 | ✅ | 未压缩格式优先 + `eglSwapInterval=0` |
@@ -40,6 +41,7 @@
 | LUT 数学 | ✅ 误差 0.0020（8bit 量化极限） | `verify_lut_math.py` |
 | 真机 UVC 采集 | ⏳ **未验证** | 本开发机无采集卡/手机 |
 | 真机 USB 权限流程 | ⏳ 未验证 | 个别国产 ROM 可能拦截 |
+| 真机 PTP 取景 | ⏳ 未验证 | 握手顺序按索尼文档 phase1→2→GetExtDeviceInfo→3；需 A7M4 实测 |
 | 实际延迟 | ⏳ 未实测 | 预期 60~110ms，优化后 40~60ms |
 | APK 签名一致性 | ✅ 已修复 | v0.8.2 起 CI 缓存固定 debug keystore；旧版需卸载一次 |
 
@@ -55,12 +57,10 @@
 
 ## 5. 下一步（按优先级）
 
-1. **M4.1 PTP 连通性**：USB Host → claim 接口 → `OpenSession(0x1002)` → `GetDeviceInfo(0x1001)`
-   → 索尼握手 `SDIO_CONNECT(0x9201)` phase 1/2/3 → `SDIO_GET_EXT_DEVICE_INFO(0x9202)`
-   → 读 `0xD221`（取景就绪）。成功即可确认相机接受自研 PTP。
-2. **M4.2 出画面**：`GET_OBJECT(0x1009)` 句柄 `0xFFFFC002` → 8 字节头（JPEG 偏移/大小）
-   → JPEG 解码 → GL 2D 纹理上屏；LUT/叠加复用。
-3. **M4.3 稳定性**：取景就绪等待、事件监听、超时/断线恢复、严格 CloseSession（否则相机卡死需断电）。
+1. **真机验证 PTP 取景（v0.10）**：A7M4 设电脑遥控 → 输入源选索尼 Type-C PTP；
+   失败时跑诊断并收集 `logcat -s PtpProbe PtpCameraSource`，按卡住的步骤调整握手。
+2. **M4.3 稳定性**：事件端点监听（0xC203）、取景帧率优化（解码复用 Bitmap）、对焦框叠加（v3.00）。
+3. **M4.4 控制（可选）**：录制开关、ISO/快门显示。
 4. 真机验收：按 `docs/BUILD-CHECKLIST.md` 第 9 节逐项勾。
 5. 可选：M2 录制/推流、M3 波形/伪色。
 
@@ -68,7 +68,7 @@
 
 ## 6. 当前版本与发布
 
-- `versionCode 8` / `versionName 0.7.1`
+- `versionCode 15` / `versionName 0.10.0`
 - APK（公开直链，免登录）：
   `https://github.com/divercode/phone-monitor/releases/download/apk-latest/app-debug.apk`
 - 发布流程见 `docs/DEVELOPMENT.md` 第 4 节

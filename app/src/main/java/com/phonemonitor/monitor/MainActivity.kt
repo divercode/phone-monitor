@@ -33,6 +33,7 @@ import com.phonemonitor.monitor.camera.SystemCameraSource
 import com.phonemonitor.monitor.gl.MonitorRenderer
 import com.phonemonitor.monitor.lut.Lut3D
 import com.phonemonitor.monitor.lut.LutStore
+import com.phonemonitor.monitor.ptp.PtpFrameSource
 import com.phonemonitor.monitor.ptp.PtpProbe
 import com.phonemonitor.monitor.settings.MonitorSettings
 import com.phonemonitor.monitor.ui.HistogramView
@@ -132,13 +133,12 @@ class MainActivity : AppCompatActivity() {
     private val cameraPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) {
-                settings.useSystemCamera = true
-                rebuildSource()
+                settings.inputSource = MonitorSettings.SOURCE_SYSTEM_CAMERA
             } else {
-                settings.useSystemCamera = false
+                settings.inputSource = MonitorSettings.SOURCE_UVC
                 toast("未授予相机权限，已切回 UVC 采集卡")
-                rebuildSource()
             }
+            rebuildSource()
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -218,13 +218,53 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------- 输入源
 
     private fun createSource(): FrameSource =
-        if (settings.useSystemCamera) {
-            SystemCameraSource(applicationContext, settings.cameraFullFrame)
-        } else {
-            UvcCameraSource(this)
+        when (settings.inputSource) {
+            MonitorSettings.SOURCE_PTP -> PtpFrameSource(applicationContext)
+            MonitorSettings.SOURCE_SYSTEM_CAMERA ->
+                SystemCameraSource(applicationContext, settings.cameraFullFrame)
+            else -> UvcCameraSource(this)
         }
 
-    /** 输入源切换（UVC 采集卡 ↔ 系统相机）：停旧源、建新源、重新挂到同一个 SurfaceTexture */
+    /** 切换输入源；系统相机先检查 CAMERA 权限 */
+    private fun selectInputSource(choice: Int) {
+        if (choice == MonitorSettings.SOURCE_SYSTEM_CAMERA &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            return
+        }
+        if (choice == settings.inputSource) return
+        settings.inputSource = choice
+        rebuildSource()
+    }
+
+    private fun showInputSourceDialog(onChanged: () -> Unit) {
+        val labels = arrayOf(
+            getString(R.string.source_uvc),
+            getString(R.string.source_ptp),
+            getString(R.string.source_system_camera),
+        )
+        AlertDialog.Builder(this)
+            .setTitle(R.string.btn_input_source)
+            .setSingleChoiceItems(labels, settings.inputSource.coerceIn(0, 2)) { dialog, which ->
+                dialog.dismiss()
+                selectInputSource(which)
+                onChanged()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun inputSourceLabel(): String = getString(
+        when (settings.inputSource) {
+            MonitorSettings.SOURCE_PTP -> R.string.source_ptp
+            MonitorSettings.SOURCE_SYSTEM_CAMERA -> R.string.source_system_camera
+            else -> R.string.source_uvc
+        },
+    )
+
+    /** 输入源切换（UVC 采集卡 / 索尼 PTP / 系统相机）：停旧源、建新源、重新挂到同一个 SurfaceTexture */
     private fun rebuildSource() {
         if (sourceStarted) {
             runCatching { source.stop() }
@@ -657,23 +697,18 @@ class MainActivity : AppCompatActivity() {
             glView.requestRender()
         }
 
-        addSwitch(container, R.string.switch_system_camera, settings.useSystemCamera) { checked ->
-            if (checked && ContextCompat.checkSelfPermission(
-                    this,
-                    Manifest.permission.CAMERA,
-                ) != PackageManager.PERMISSION_GRANTED
-            ) {
-                settings.useSystemCamera = true
-                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-            } else {
-                settings.useSystemCamera = checked
-                rebuildSource()
+        container.addView(sectionTitle(R.string.section_source))
+        lateinit var sourceRow: TextView
+        sourceRow = addActionRow(container, R.string.btn_input_source) {
+            showInputSourceDialog {
+                sourceRow.text = getString(R.string.btn_input_source) + "：" + inputSourceLabel()
             }
         }
+        sourceRow.text = getString(R.string.btn_input_source) + "：" + inputSourceLabel()
 
         addSwitch(container, R.string.switch_camera_full_frame, settings.cameraFullFrame) {
             settings.cameraFullFrame = it
-            if (settings.useSystemCamera) rebuildSource()
+            if (settings.inputSource == MonitorSettings.SOURCE_SYSTEM_CAMERA) rebuildSource()
         }
 
         // Type-C PTP 协议诊断（相机 USB 模式 = 电脑遥控/PC Remote）
@@ -832,7 +867,7 @@ class MainActivity : AppCompatActivity() {
         parent: LinearLayout,
         labelRes: Int,
         onClick: () -> Unit,
-    ) {
+    ): TextView {
         val row = TextView(this).apply {
             setText(labelRes)
             textSize = 14f
@@ -848,6 +883,7 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(10) },
         )
+        return row
     }
 
     // ------------------------------------------------------------- PTP 诊断
@@ -864,12 +900,22 @@ class MainActivity : AppCompatActivity() {
             .setCancelable(false)
             .create()
         progress.show()
+        // 诊断与实时取景不能同时占用相机：先停取流，诊断结束后恢复
+        val pausedPtp = settings.inputSource == MonitorSettings.SOURCE_PTP && sourceStarted
+        if (pausedPtp) {
+            source.stop()
+            sourceStarted = false
+        }
         Thread {
             val result = runCatching { PtpProbe.run(applicationContext) }
                 .getOrElse { e -> PtpProbe.Result(listOf("异常：${e.message}"), false) }
             runOnUiThread {
                 if (destroyed) return@runOnUiThread
                 progress.dismiss()
+                if (pausedPtp && resumed && !sourceStarted) {
+                    source.start(sourceCallback)
+                    sourceStarted = true
+                }
                 showProbeResult(result)
             }
         }.start()

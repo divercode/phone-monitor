@@ -66,12 +66,31 @@ class MonitorSettings(context: Context) {
         get() = prefs.getBoolean(KEY_USE_SYSTEM_CAMERA, false)
         set(value) = prefs.edit().putBoolean(KEY_USE_SYSTEM_CAMERA, value).apply()
 
+    /**
+     * 输入源：[SOURCE_UVC] HDMI 采集卡 / [SOURCE_PTP] 索尼 Type-C PTP / [SOURCE_SYSTEM_CAMERA] 系统相机。
+     * 旧版本只有 [useSystemCamera] 开关，未设置时从它迁移。
+     */
+    var inputSource: Int
+        get() = prefs.getInt(
+            KEY_INPUT_SOURCE,
+            if (useSystemCamera) SOURCE_SYSTEM_CAMERA else SOURCE_UVC,
+        )
+        set(value) = prefs.edit()
+            .putInt(KEY_INPUT_SOURCE, value)
+            .putBoolean(KEY_USE_SYSTEM_CAMERA, value == SOURCE_SYSTEM_CAMERA)
+            .apply()
+
     /** 系统相机是否用全画幅（4:3，接近传感器比例，避免上下裁剪） */
     var cameraFullFrame: Boolean
         get() = prefs.getBoolean(KEY_CAMERA_FULL_FRAME, true)
         set(value) = prefs.edit().putBoolean(KEY_CAMERA_FULL_FRAME, value).apply()
 
     companion object {
+        const val SOURCE_UVC = 0
+        const val SOURCE_PTP = 1
+        const val SOURCE_SYSTEM_CAMERA = 2
+
+        private const val KEY_INPUT_SOURCE = "input_source"
         private const val PREFS_NAME = "monitor_settings"
         private const val KEY_LUT_ENABLED = "lut_enabled"
         private const val KEY_PEAKING = "peaking"

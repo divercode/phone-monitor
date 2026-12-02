@@ -18,13 +18,13 @@
   提供，其版权归 Sony，见 `app/src/main/assets/luts/SOURCE.txt`。
 - 不要引入新的 UI 框架/重型依赖；保持"Kotlin + 代码构建 UI + GLES2"的现有结构。
 
-## 当前状态速记（v0.9.0）
+## 当前状态速记（v0.10.0）
 
 - M1 完成：UVC 预览、LUT（内置 8 个索尼 Look LUT + 用户增删）、峰值/斑马/网格/直方图、
   低延迟、帧率、图标与 HUD、**系统相机测试源（可选）**。
-- M4 部分：`ptp/PtpProbe.kt` 已实现 PTP 协议诊断（设置里可运行）；**实时取景取流（M4.2）未实现**，
-  所以相机「电脑遥控」模式下 App 显示"无信号"是预期行为。
-- 未验证：真机采集、真机 USB 权限流程、实际延迟。
+- M4：`ptp/PtpFrameSource.kt` 实现索尼 Type-C PTP 实时取景（设置 → 输入源 → 索尼 Type-C PTP），
+  JPEG 画到渲染器 SurfaceTexture，复用全部 LUT/叠加；`ptp/PtpProbe.kt` 为诊断。**未真机验证**。
+- 未验证：真机采集、真机 USB 权限流程、真机 PTP 取景、实际延迟。
 
 ## 常用命令
 

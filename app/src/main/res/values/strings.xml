@@ -23,9 +23,13 @@
     <string name="switch_safe_area">安全框</string>
     <string name="switch_histogram">显示直方图</string>
     <string name="switch_low_latency">低延迟模式（关闭垂直同步，可能撕裂）</string>
-    <string name="switch_system_camera">输入源：使用系统相机（测试用）</string>
+    <string name="section_source">输入源</string>
+    <string name="btn_input_source">输入源</string>
+    <string name="source_uvc">HDMI 采集卡（UVC）</string>
+    <string name="source_ptp">索尼 Type-C PTP（相机 USB 模式 = 电脑遥控，带 S-Log3）</string>
+    <string name="source_system_camera">手机系统相机（测试用）</string>
     <string name="switch_camera_full_frame">系统相机：全画幅 4:3（避免上下裁剪）</string>
-    <string name="section_ptp">Type-C PTP 诊断（相机 USB 模式 = 电脑遥控）</string>
+    <string name="section_ptp">Type-C PTP 诊断（连不上时运行，可复制日志）</string>
     <string name="btn_ptp_probe">运行 PTP 协议诊断</string>
     <string name="slider_peak_threshold">峰值阈值（越小越灵敏）</string>
     <string name="slider_zebra_threshold">斑马阈值 (IRE %)</string>

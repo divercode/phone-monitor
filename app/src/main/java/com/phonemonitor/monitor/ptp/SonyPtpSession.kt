@@ -1,0 +1,232 @@
+package com.phonemonitor.monitor.ptp
+
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.hardware.usb.UsbConstants
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbDeviceConnection
+import android.hardware.usb.UsbEndpoint
+import android.hardware.usb.UsbInterface
+import android.hardware.usb.UsbManager
+import android.os.Build
+import java.util.Locale
+
+/**
+ * 一条到索尼相机（USB 连接模式 = 电脑遥控 / PC Remote）的 PTP 会话。
+ *
+ * 封装 ISO 15740 会话 + 索尼 SDIO 扩展握手 + 实时取景取帧，诊断（[PtpProbe]）与
+ * 取流（[PtpFrameSource]）共用。所有方法都是阻塞的，必须在工作线程调用，且同一会话
+ * 只能由一个线程使用。
+ *
+ * 用完必须 [close]：会话不关闭相机会卡在遥控状态，要断电/重插才能恢复。
+ */
+class SonyPtpSession private constructor(
+    private val connection: UsbDeviceConnection,
+    private val usbInterface: UsbInterface,
+    private val transport: PtpTransport,
+) {
+    private var sessionOpen = false
+
+    /** OpenSession；遇到"会话已打开"（上次异常退出的残留）会先关再开一次 */
+    fun openSession(log: (String) -> Unit): Boolean {
+        var open = transport.transaction(OP_OPEN_SESSION, intArrayOf(SESSION_ID))
+        log("OpenSession 响应=0x${hex(open.code)}（${responseHint(open.code)}）")
+        if (open.code == RESPONSE_SESSION_ALREADY_OPEN) {
+            log("检测到残留会话，先 CloseSession 再重开…")
+            runCatching { transport.transaction(OP_CLOSE_SESSION) }
+            open = transport.transaction(OP_OPEN_SESSION, intArrayOf(SESSION_ID))
+            log("OpenSession 重试响应=0x${hex(open.code)}（${responseHint(open.code)}）")
+        } else if (open.code == RESPONSE_DEVICE_BUSY) {
+            log("设备忙，500ms 后重试一次…")
+            Thread.sleep(500)
+            open = transport.transaction(OP_OPEN_SESSION, intArrayOf(SESSION_ID))
+            log("OpenSession 重试响应=0x${hex(open.code)}（${responseHint(open.code)}）")
+        }
+        sessionOpen = open.code == RESPONSE_OK
+        return sessionOpen
+    }
+
+    fun getDeviceInfo(log: (String) -> Unit) {
+        val info = transport.transaction(OP_GET_DEVICE_INFO)
+        log(
+            "GetDeviceInfo 响应=0x${hex(info.code)}（${responseHint(info.code)}），" +
+                "数据 ${info.data?.size ?: 0} 字节",
+        )
+    }
+
+    /**
+     * 索尼 SDIO 握手，顺序与 Sony Camera Remote Command 文档 / libgphoto2 一致：
+     * SDIO_Connect(1) → SDIO_Connect(2) → SDIO_GetExtDeviceInfo → SDIO_Connect(3)。
+     * 完成后相机才接受私有属性与实时取景对象。
+     */
+    fun handshake(log: (String) -> Unit): Boolean {
+        for (phase in 1..2) {
+            if (!sdioConnect(phase, log)) return false
+        }
+
+        var extOk = false
+        // 相机刚进遥控状态时可能还没准备好，按文档建议重试几次；v3.00 失败再退到 v2.00
+        attempts@ for (attempt in 1..3) {
+            for (version in intArrayOf(PROTOCOL_V3, PROTOCOL_V2)) {
+                val resp = transport.transaction(SDIO_GET_EXT_DEVICE_INFO, intArrayOf(version, 1))
+                log(
+                    "SDIO_GetExtDeviceInfo(ver=0x${hex(version)}) " +
+                        "响应=0x${hex(resp.code)}（${responseHint(resp.code)}）" +
+                        " 数据 ${resp.data?.size ?: 0} 字节",
+                )
+                if (resp.code == RESPONSE_OK) {
+                    extOk = true
+                    break@attempts
+                }
+            }
+            Thread.sleep(200)
+        }
+        if (!extOk) log("→ SDIO_GetExtDeviceInfo 未成功，继续尝试 phase3（部分固件可忽略）")
+
+        return sdioConnect(3, log)
+    }
+
+    private fun sdioConnect(phase: Int, log: (String) -> Unit): Boolean {
+        val resp = transport.transaction(SDIO_CONNECT, intArrayOf(phase, 0, 0))
+        log("SDIO_Connect phase$phase 响应=0x${hex(resp.code)}（${responseHint(resp.code)}）")
+        if (resp.code != RESPONSE_OK) {
+            log("→ SDIO_Connect 在 phase$phase 失败：相机不在电脑遥控模式，或固件协议版本不同")
+        }
+        return resp.code == RESPONSE_OK
+    }
+
+    /** 读 0xD221 LIVE_VIEW_STATUS，返回（响应码, 原始数据） */
+    fun liveViewStatus(): PtpResponse =
+        transport.transaction(OP_GET_DEVICE_PROP_VALUE, intArrayOf(PROP_LIVE_VIEW_STATUS))
+
+    /**
+     * 取一帧实时取景对象。返回的 [PtpResponse.data] 用 [SonyLiveView.locateJpeg] 解析；
+     * 响应码不是 OK（例如相机还没准备好）时 data 可能为空，调用方稍后重试即可。
+     */
+    fun getLiveViewObject(): PtpResponse =
+        transport.transaction(
+            OP_GET_OBJECT,
+            intArrayOf(HANDLE_LIVE_VIEW),
+            timeoutMs = LIVE_VIEW_TIMEOUT_MS,
+        )
+
+    /** 关会话 + 释放接口 + 关连接。任何路径（含异常/拔线）都要走到这里 */
+    fun close() {
+        if (sessionOpen) {
+            sessionOpen = false
+            runCatching { transport.transaction(OP_CLOSE_SESSION, timeoutMs = 1000) }
+        }
+        runCatching { connection.releaseInterface(usbInterface) }
+        runCatching { connection.close() }
+    }
+
+    companion object {
+        const val SONY_VENDOR_ID = 0x054C
+
+        const val RESPONSE_OK = 0x2001
+        private const val RESPONSE_DEVICE_BUSY = 0x2019
+        private const val RESPONSE_SESSION_ALREADY_OPEN = 0x201E
+
+        private const val OP_GET_DEVICE_INFO = 0x1001
+        private const val OP_OPEN_SESSION = 0x1002
+        private const val OP_CLOSE_SESSION = 0x1003
+        private const val OP_GET_OBJECT = 0x1009
+        private const val OP_GET_DEVICE_PROP_VALUE = 0x1015
+
+        private const val SDIO_CONNECT = 0x9201
+        private const val SDIO_GET_EXT_DEVICE_INFO = 0x9202
+        private const val PROP_LIVE_VIEW_STATUS = 0xD221
+
+        private const val PROTOCOL_V3 = 0x012C
+        private const val PROTOCOL_V2 = 0x00C8
+
+        /** 实时取景图像的固定对象句柄 */
+        private const val HANDLE_LIVE_VIEW = 0xFFFFC002.toInt()
+        private const val LIVE_VIEW_TIMEOUT_MS = 2500
+        private const val SESSION_ID = 1
+
+        private const val ACTION_USB_PERMISSION = "com.phonemonitor.USB_PERMISSION"
+
+        fun findSonyDevice(manager: UsbManager): UsbDevice? =
+            manager.deviceList.values.firstOrNull { it.vendorId == SONY_VENDOR_ID }
+
+        /** 弹系统 USB 授权框；结果用 [UsbManager.hasPermission] 轮询 */
+        fun requestPermission(context: Context, manager: UsbManager, device: UsbDevice) {
+            val intent = Intent(ACTION_USB_PERMISSION).setPackage(context.packageName)
+            var flags = PendingIntent.FLAG_UPDATE_CURRENT
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                flags = flags or PendingIntent.FLAG_MUTABLE
+            }
+            val pending = PendingIntent.getBroadcast(context, 0, intent, flags)
+            manager.requestPermission(device, pending)
+        }
+
+        /** 打开设备并认领 PTP 接口（需已有 USB 权限）。失败返回 null，原因写进 log */
+        fun open(
+            manager: UsbManager,
+            device: UsbDevice,
+            log: (String) -> Unit,
+        ): SonyPtpSession? {
+            val resolved = findInterface(device)
+            if (resolved == null) {
+                log("没有找到可用的 bulk 接口（相机可能处于 MSC/充电模式）")
+                return null
+            }
+            val (intf, inEp, outEp) = resolved
+            log(
+                "使用接口 #${intf.id} class=${intf.interfaceClass} " +
+                    "subclass=${intf.interfaceSubclass} protocol=${intf.interfaceProtocol}",
+            )
+            val connection = manager.openDevice(device)
+            if (connection == null) {
+                log("openDevice 失败（设备可能被其他程序占用）")
+                return null
+            }
+            if (!connection.claimInterface(intf, true)) {
+                log("claimInterface 失败（相机可能被其他 App 占用，或 USB 需要重插）")
+                runCatching { connection.close() }
+                return null
+            }
+            return SonyPtpSession(connection, intf, PtpTransport(connection, inEp, outEp))
+        }
+
+        private fun findInterface(
+            device: UsbDevice,
+        ): Triple<UsbInterface, UsbEndpoint, UsbEndpoint>? {
+            val candidates = (0 until device.interfaceCount).mapNotNull { index ->
+                val intf = device.getInterface(index)
+                var inEp: UsbEndpoint? = null
+                var outEp: UsbEndpoint? = null
+                for (i in 0 until intf.endpointCount) {
+                    val ep = intf.getEndpoint(i)
+                    if (ep.type != UsbConstants.USB_ENDPOINT_XFER_BULK) continue
+                    if (ep.direction == UsbConstants.USB_DIR_IN) inEp = ep else outEp = ep
+                }
+                val a = inEp
+                val b = outEp
+                if (a != null && b != null) Triple(intf, a, b) else null
+            }
+            // 优先 PTP 标准接口类 6（Still Image），其次任意带 bulk 收发的接口
+            return candidates.firstOrNull { it.first.interfaceClass == 6 }
+                ?: candidates.firstOrNull()
+        }
+
+        fun responseHint(code: Int): String = when (code) {
+            0x2001 -> "成功"
+            0x2002 -> "通用错误"
+            0x2003 -> "会话未打开"
+            0x2004 -> "事务 ID 非法"
+            0x2005 -> "操作不支持"
+            0x2006 -> "参数不支持"
+            0x2009 -> "对象句柄无效"
+            0x200A -> "属性不支持"
+            0x200F -> "拒绝访问"
+            0x2019 -> "设备忙"
+            0x201E -> "会话已打开"
+            else -> "未知响应"
+        }
+
+        fun hex(value: Int): String = String.format(Locale.US, "%04X", value and 0xFFFF)
+    }
+}

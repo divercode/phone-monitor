@@ -54,8 +54,11 @@ app/src/main/java/com/phonemonitor/monitor/
 ├── camera/
 │   └── SystemCameraSource.kt # 可选的系统相机测试源（Camera2 → SurfaceTexture）
 ├── ptp/
-│   ├── PtpTransport.kt    # ISO 15740 PTP 容器/事务（USB bulk，命令+小数据）
-│   └── PtpProbe.kt        # Type-C PTP 协议诊断（OpenSession/SDIO 握手/0xD221）
+│   ├── PtpTransport.kt    # ISO 15740 PTP 容器/事务（USB bulk，包对齐读取，大数据阶段）
+│   ├── SonyPtpSession.kt  # 索尼会话：打开接口/OpenSession/SDIO 握手/取景对象/CloseSession
+│   ├── SonyLiveView.kt    # 取景对象解析（8 字节头 → JPEG 区间，纯 JVM，有单测）
+│   ├── PtpFrameSource.kt  # FrameSource：取景 JPEG → 画到 SurfaceTexture，自动重连
+│   └── PtpProbe.kt        # Type-C PTP 协议诊断（握手 + 试取一帧）
 ├── settings/MonitorSettings.kt
 └── ui/HistogramView.kt
 
@@ -144,9 +147,11 @@ python .tools/check_docs.py       # 文档相对链接与仓库路径
 - 取帧：`GET_OBJECT 0x1009`，句柄 `0xFFFFC002`；返回 8 字节头 + JPEG
 - 实现建议：新增 `ptp/PtpFrameSource.kt`；渲染层增加 2D 纹理输入路径；严格 CloseSession
 
-**当前进度**：`ptp/PtpProbe.kt` 已实现诊断版（发现设备→USB 权限→OpenSession→GetDeviceInfo
-→ SDIO_CONNECT 1/2/3→SDIO_GET_EXT_DEVICE_INFO→读 0xD221），可在 App「设置 → PTP 协议诊断」
-运行并复制结果；下一步把 `GET_OBJECT 0xFFFFC002` 的 JPEG 取流接到 GL 2D 纹理（M4.2）。
+**当前进度（v0.10.0）**：`ptp/PtpFrameSource.kt` 实现实时取景（设置 → 输入源 → 索尼 Type-C PTP）。
+设计决策：不新增 GL 2D 纹理路径，而是把解码后的 JPEG 用 `Surface.lockHardwareCanvas()`
+画到渲染器已有的 SurfaceTexture，渲染层零改动、所有叠加复用。握手顺序按索尼文档：
+`SDIO_Connect(1) → (2) → SDIO_GetExtDeviceInfo → (3)`。取流与诊断用 `PtpFrameSource.SESSION_LOCK`
+互斥，保证旧会话 CloseSession 之后才开新会话。
 
 风险：机型/固件差异、Android USB 权限、手机给相机供电；**会话未关闭会卡死相机需断电**。
 

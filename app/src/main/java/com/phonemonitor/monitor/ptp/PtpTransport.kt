@@ -9,8 +9,12 @@ import java.nio.ByteOrder
 class PtpResponse(val code: Int, val params: IntArray, val data: ByteArray?)
 
 /**
- * 极简 PTP（ISO 15740）USB 传输层：只实现"命令 + 可选小数据"的同步事务，
- * 用于协议诊断。数据阶段超过单容器（64KB）的 GetObject 实时取景留给后续 M4.2。
+ * PTP（ISO 15740）USB 传输层：同步事务 = 命令 → [数据] → 响应。
+ *
+ * 读取按 USB 包对齐：每次 bulkTransfer 请求的长度都是端点包大小的整数倍，
+ * 否则相机一个包里发来的字节多于请求长度时会 EOVERFLOW 丢数据。
+ * 数据阶段可以跨任意多次传输（实时取景一帧 JPEG 约 50~300KB）。
+ * 是否有数据阶段由相机发回的容器类型自动判断，调用方不需要事先知道。
  */
 class PtpTransport(
     private val connection: UsbDeviceConnection,
@@ -20,21 +24,40 @@ class PtpTransport(
     /** PTP 事务 ID 从 0 开始（ISO 15740：OpenSession 用 0，之后递增） */
     private var transactionId = -1
 
+    private val inPacket = endpointIn.maxPacketSize.coerceAtLeast(1)
+    private val scratch = ByteArray(CHUNK)
+
+    /** 上一次读取多读到的、属于下一个容器的字节（相机不发 ZLP 时可能出现） */
+    private var pending: ByteArray? = null
+
     fun transaction(
         code: Int,
         params: IntArray = IntArray(0),
         dataOut: ByteArray? = null,
-        expectData: Boolean = false,
+        timeoutMs: Int = TIMEOUT_MS,
     ): PtpResponse {
         val tid = ++transactionId
         writeCommand(code, params, tid)
         if (dataOut != null) writeData(code, tid, dataOut)
-        val data = if (expectData) readSingleDataContainer() else null
-        val response = readContainer()
-        check(response.type == TYPE_RESPONSE) {
-            "期望响应容器，实际 type=0x${response.type.toString(16)} code=0x${response.code.toString(16)}"
+
+        var data: ByteArray? = null
+        repeat(MAX_CONTAINERS_PER_TRANSACTION) {
+            val container = readContainer(timeoutMs)
+            when (container.type) {
+                TYPE_DATA -> data = container.payload
+                TYPE_RESPONSE -> {
+                    // 事务 ID 对不上的是上一个事务的迟到响应，丢弃继续读
+                    if (container.transactionId == tid) {
+                        return PtpResponse(container.code, container.params, data)
+                    }
+                }
+                else -> error(
+                    "意外的容器 type=0x${container.type.toString(16)} " +
+                        "code=0x${container.code.toString(16)}",
+                )
+            }
         }
-        return PtpResponse(response.code, response.params, data)
+        error("事务 0x${code.toString(16)} 没有收到响应容器")
     }
 
     // ---------------------------------------------------------------- write
@@ -47,81 +70,90 @@ class PtpTransport(
     }
 
     private fun writeData(code: Int, tid: Int, data: ByteArray) {
-        val buffer = ByteBuffer.allocate(12 + data.size).order(ByteOrder.LITTLE_ENDIAN)
-        buffer.putInt(12 + data.size)
-        buffer.putShort(TYPE_DATA.toShort())
-        buffer.putShort(code.toShort())
-        buffer.putInt(tid)
-        buffer.put(data)
-        // 写完后若总长度是端点包大小的整数倍，需要 ZLP 结束数据阶段
-        val bytes = buffer.array()
-        writeRaw(bytes)
+        val bytes = writeContainer(TYPE_DATA, code, tid, data)
+        // 总长度是端点包大小的整数倍时，需要 ZLP 结束数据阶段
         val maxPacket = endpointOut.maxPacketSize
-        if (maxPacket > 0 && bytes.size % maxPacket == 0) {
+        if (maxPacket > 0 && bytes % maxPacket == 0) {
             connection.bulkTransfer(endpointOut, ByteArray(0), 0, 0, TIMEOUT_MS)
         }
     }
 
-    private fun writeContainer(type: Int, code: Int, tid: Int, payload: ByteArray) {
-        val buffer = ByteBuffer.allocate(12 + payload.size).order(ByteOrder.LITTLE_ENDIAN)
-        buffer.putInt(12 + payload.size)
+    /** 返回写出的总字节数 */
+    private fun writeContainer(type: Int, code: Int, tid: Int, payload: ByteArray): Int {
+        val buffer = ByteBuffer.allocate(HEADER + payload.size).order(ByteOrder.LITTLE_ENDIAN)
+        buffer.putInt(HEADER + payload.size)
         buffer.putShort(type.toShort())
         buffer.putShort(code.toShort())
         buffer.putInt(tid)
         buffer.put(payload)
-        writeRaw(buffer.array())
-    }
-
-    private fun writeRaw(bytes: ByteArray) {
+        val bytes = buffer.array()
         var offset = 0
         while (offset < bytes.size) {
-            val chunk = minOf(16 * 1024, bytes.size - offset)
+            val chunk = minOf(CHUNK, bytes.size - offset)
             val sent = connection.bulkTransfer(endpointOut, bytes, offset, chunk, TIMEOUT_MS)
             check(sent > 0) { "USB 写入失败（offset=$offset）" }
             offset += sent
         }
+        return bytes.size
     }
 
     // ---------------------------------------------------------------- read
 
-    private fun readSingleDataContainer(): ByteArray {
-        val container = readContainer()
-        check(container.type == TYPE_DATA) {
-            "期望数据容器，实际 type=0x${container.type.toString(16)} code=0x${container.code.toString(16)}"
+    private fun readContainer(timeoutMs: Int): Container {
+        // 第一段：至少要拿到 12 字节容器头
+        var n: Int
+        val carried = pending
+        if (carried != null) {
+            pending = null
+            System.arraycopy(carried, 0, scratch, 0, carried.size)
+            n = carried.size
+        } else {
+            var zeroReads = 0
+            while (true) {
+                n = connection.bulkTransfer(endpointIn, scratch, 0, CHUNK, timeoutMs)
+                if (n >= HEADER) break
+                // 0 字节 = 上一个容器结尾的 ZLP，跳过；负数 = 超时/断开
+                check(n == 0 && ++zeroReads <= 4) { "USB 读取失败（容器头，返回 $n）" }
+            }
         }
-        return container.payload
-    }
 
-    private fun readContainer(): Container {
-        val header = readFully(12)
-        val bb = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
-        val length = bb.int
+        val bb = ByteBuffer.wrap(scratch, 0, HEADER).order(ByteOrder.LITTLE_ENDIAN)
+        val length = bb.int.toLong() and 0xFFFFFFFFL
         val type = bb.short.toInt() and 0xFFFF
         val code = bb.short.toInt() and 0xFFFF
         val tid = bb.int
-        check(length >= 12) { "PTP 容器长度非法: $length" }
-        val payload = if (length > 12) readFully(length - 12) else ByteArray(0)
-        val params = if ((type == TYPE_COMMAND || type == TYPE_RESPONSE) && payload.size >= 4) {
+        check(n >= HEADER) { "PTP 容器头不完整（$n 字节）" }
+        check(length >= HEADER.toLong() && length <= MAX_CONTAINER) { "PTP 容器长度非法: $length" }
+
+        val payloadSize = (length - HEADER).toInt()
+        val payload = ByteArray(payloadSize)
+        var got = minOf(n - HEADER, payloadSize)
+        System.arraycopy(scratch, HEADER, payload, 0, got)
+        if (n - HEADER > payloadSize) {
+            pending = scratch.copyOfRange(HEADER + payloadSize, n)
+        }
+
+        while (got < payloadSize) {
+            val remaining = payloadSize - got
+            val want = minOf(CHUNK, roundUpToPacket(remaining))
+            val read = connection.bulkTransfer(endpointIn, scratch, 0, want, timeoutMs)
+            check(read > 0) { "USB 读取失败（需要 $payloadSize 字节，已读 $got，返回 $read）" }
+            val take = minOf(read, remaining)
+            System.arraycopy(scratch, 0, payload, got, take)
+            got += take
+            if (read > take) pending = scratch.copyOfRange(take, read)
+        }
+
+        val params = if (type == TYPE_RESPONSE && payloadSize >= 4) {
             val p = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
-            IntArray(payload.size / 4) { p.int }
+            IntArray(payloadSize / 4) { p.int }
         } else {
             IntArray(0)
         }
         return Container(type, code, tid, payload, params)
     }
 
-    private fun readFully(size: Int): ByteArray {
-        val out = ByteArray(size)
-        var offset = 0
-        while (offset < size) {
-            val read = connection.bulkTransfer(
-                endpointIn, out, offset, size - offset, TIMEOUT_MS,
-            )
-            check(read > 0) { "USB 读取失败（需要 $size 字节，已读 $offset）" }
-            offset += read
-        }
-        return out
-    }
+    private fun roundUpToPacket(size: Int): Int = ((size + inPacket - 1) / inPacket) * inPacket
 
     private class Container(
         val type: Int,
@@ -132,10 +164,15 @@ class PtpTransport(
     )
 
     companion object {
-        private const val TIMEOUT_MS = 3000
+        const val TIMEOUT_MS = 3000
+        private const val HEADER = 12
+
+        /** 单次 bulkTransfer 上限（Android 9 以前超过 16384 会被截断）；是 512/1024 的整数倍 */
+        private const val CHUNK = 16384
+        private const val MAX_CONTAINER = 64L * 1024 * 1024
+        private const val MAX_CONTAINERS_PER_TRANSACTION = 4
         private const val TYPE_COMMAND = 1
         private const val TYPE_DATA = 2
         private const val TYPE_RESPONSE = 3
-        private const val TYPE_EVENT = 4
     }
 }
