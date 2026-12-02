@@ -8,6 +8,31 @@ import java.nio.ByteOrder
 /** PTP 响应容器 */
 class PtpResponse(val code: Int, val params: IntArray, val data: ByteArray?)
 
+/** USB bulk 收发抽象：真机用 [UsbBulkPipe]，单测用模拟相机 */
+interface BulkPipe {
+    val inPacketSize: Int
+    val outPacketSize: Int
+
+    /** 返回读到的字节数；0 = 零长度包；负数 = 超时/错误 */
+    fun read(buffer: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int
+    fun write(buffer: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int
+}
+
+class UsbBulkPipe(
+    private val connection: UsbDeviceConnection,
+    private val endpointIn: UsbEndpoint,
+    private val endpointOut: UsbEndpoint,
+) : BulkPipe {
+    override val inPacketSize: Int get() = endpointIn.maxPacketSize
+    override val outPacketSize: Int get() = endpointOut.maxPacketSize
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int =
+        connection.bulkTransfer(endpointIn, buffer, offset, length, timeoutMs)
+
+    override fun write(buffer: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int =
+        connection.bulkTransfer(endpointOut, buffer, offset, length, timeoutMs)
+}
+
 /**
  * PTP（ISO 15740）USB 传输层：同步事务 = 命令 → [数据] → 响应。
  *
@@ -16,15 +41,18 @@ class PtpResponse(val code: Int, val params: IntArray, val data: ByteArray?)
  * 数据阶段可以跨任意多次传输（实时取景一帧 JPEG 约 50~300KB）。
  * 是否有数据阶段由相机发回的容器类型自动判断，调用方不需要事先知道。
  */
-class PtpTransport(
-    private val connection: UsbDeviceConnection,
-    private val endpointIn: UsbEndpoint,
-    private val endpointOut: UsbEndpoint,
-) {
+class PtpTransport(private val pipe: BulkPipe) {
+
+    constructor(
+        connection: UsbDeviceConnection,
+        endpointIn: UsbEndpoint,
+        endpointOut: UsbEndpoint,
+    ) : this(UsbBulkPipe(connection, endpointIn, endpointOut))
+
     /** PTP 事务 ID 从 0 开始（ISO 15740：OpenSession 用 0，之后递增） */
     private var transactionId = -1
 
-    private val inPacket = endpointIn.maxPacketSize.coerceAtLeast(1)
+    private val inPacket = pipe.inPacketSize.coerceAtLeast(1)
     private val scratch = ByteArray(CHUNK)
 
     /** 上一次读取多读到的、属于下一个容器的字节（相机不发 ZLP 时可能出现） */
@@ -72,9 +100,9 @@ class PtpTransport(
     private fun writeData(code: Int, tid: Int, data: ByteArray) {
         val bytes = writeContainer(TYPE_DATA, code, tid, data)
         // 总长度是端点包大小的整数倍时，需要 ZLP 结束数据阶段
-        val maxPacket = endpointOut.maxPacketSize
+        val maxPacket = pipe.outPacketSize
         if (maxPacket > 0 && bytes % maxPacket == 0) {
-            connection.bulkTransfer(endpointOut, ByteArray(0), 0, 0, TIMEOUT_MS)
+            pipe.write(ByteArray(0), 0, 0, TIMEOUT_MS)
         }
     }
 
@@ -90,7 +118,7 @@ class PtpTransport(
         var offset = 0
         while (offset < bytes.size) {
             val chunk = minOf(CHUNK, bytes.size - offset)
-            val sent = connection.bulkTransfer(endpointOut, bytes, offset, chunk, TIMEOUT_MS)
+            val sent = pipe.write(bytes, offset, chunk, TIMEOUT_MS)
             check(sent > 0) { "USB 写入失败（offset=$offset）" }
             offset += sent
         }
@@ -110,7 +138,7 @@ class PtpTransport(
         } else {
             var zeroReads = 0
             while (true) {
-                n = connection.bulkTransfer(endpointIn, scratch, 0, CHUNK, timeoutMs)
+                n = pipe.read(scratch, 0, CHUNK, timeoutMs)
                 if (n >= HEADER) break
                 // 0 字节 = 上一个容器结尾的 ZLP，跳过；负数 = 超时/断开
                 check(n == 0 && ++zeroReads <= 4) { "USB 读取失败（容器头，返回 $n）" }
@@ -136,7 +164,7 @@ class PtpTransport(
         while (got < payloadSize) {
             val remaining = payloadSize - got
             val want = minOf(CHUNK, roundUpToPacket(remaining))
-            val read = connection.bulkTransfer(endpointIn, scratch, 0, want, timeoutMs)
+            val read = pipe.read(scratch, 0, want, timeoutMs)
             check(read > 0) { "USB 读取失败（需要 $payloadSize 字节，已读 $got，返回 $read）" }
             val take = minOf(read, remaining)
             System.arraycopy(scratch, 0, payload, got, take)

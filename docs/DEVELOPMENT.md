@@ -27,7 +27,7 @@ cd phone-monitor
 **命令行（已装 Android SDK + Gradle 8.7）**
 
 ```bash
-gradle testDebugUnitTest   # 12 个纯 JVM 用例
+gradle testDebugUnitTest   # 21 个纯 JVM 用例（含模拟索尼相机 PTP 会话）
 gradle assembleDebug       # 产物 app/build/outputs/apk/debug/app-debug.apk
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
@@ -167,6 +167,10 @@ python .tools/check_docs.py       # 文档相对链接与仓库路径
 - 网络偶发不稳定（TLS/限流），必要时重试。
 
 换到有 git 的机器后，直接用标准 `git clone/commit/push` 即可，上面的脚本可不使用。
+
+**Windows 本地编译注意**：仓库路径含中文（如 `D:\手机监视器`）时，AGP 需要
+`-Pandroid.overridePathCheck=true` 才肯构建，但单测仍会因类路径编码全部报
+`ClassNotFoundException`。把工程复制到纯 ASCII 路径再跑 `gradle testDebugUnitTest` 即可。
 
 ## 9. 真机验收
 

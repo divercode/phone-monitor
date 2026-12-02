@@ -1,6 +1,6 @@
 # 开发进度快照（交接给另一台开发机 / DSH）
 
-> 更新时间：2026-12-02 · 版本 **v0.10.0**（versionCode 15）
+> 更新时间：2026-12-02 · 版本 **v0.10.1**（versionCode 16）
 > 仓库：<https://github.com/divercode/phone-monitor>（public，默认分支 `main`）
 > 最近 CI：构建 + 单测通过，APK 自动发布到 Release `apk-latest`
 
@@ -36,11 +36,12 @@
 | 项目 | 结论 | 证据 |
 |---|---|---|
 | 编译 | ✅ 通过 | GitHub Actions `assembleDebug` 成功 |
-| 单元测试 | ✅ 12 例通过 | `testDebugUnitTest`（LUT 解析 + 图集打包） |
+| 单元测试 | ✅ 21 例通过 | `testDebugUnitTest`（LUT 解析/图集 12 + 取景解析 4 + 模拟索尼相机完整 PTP 会话 5） |
 | 静态自检 | ✅ 全绿 | `.tools/check_*.py` + `verify_lut_math.py` |
 | LUT 数学 | ✅ 误差 0.0020（8bit 量化极限） | `verify_lut_math.py` |
 | 真机 UVC 采集 | ⏳ **未验证** | 本开发机无采集卡/手机 |
 | 真机 USB 权限流程 | ⏳ 未验证 | 个别国产 ROM 可能拦截 |
+| PTP 协议（模拟相机） | ✅ 通过 | `FakeSonyCamera` 按真实 USB 分包/ZLP/溢出语义；变异测试确认能抓到握手顺序错误 |
 | 真机 PTP 取景 | ⏳ 未验证 | 握手顺序按索尼文档 phase1→2→GetExtDeviceInfo→3；需 A7M4 实测 |
 | 实际延迟 | ⏳ 未实测 | 预期 60~110ms，优化后 40~60ms |
 | APK 签名一致性 | ✅ 已修复 | v0.8.2 起 CI 缓存固定 debug keystore；旧版需卸载一次 |
@@ -68,7 +69,7 @@
 
 ## 6. 当前版本与发布
 
-- `versionCode 15` / `versionName 0.10.0`
+- `versionCode 16` / `versionName 0.10.1`
 - APK（公开直链，免登录）：
   `https://github.com/divercode/phone-monitor/releases/download/apk-latest/app-debug.apk`
 - 发布流程见 `docs/DEVELOPMENT.md` 第 4 节

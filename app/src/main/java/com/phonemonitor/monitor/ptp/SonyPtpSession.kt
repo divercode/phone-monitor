@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
-import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
@@ -21,10 +20,10 @@ import java.util.Locale
  *
  * 用完必须 [close]：会话不关闭相机会卡在遥控状态，要断电/重插才能恢复。
  */
-class SonyPtpSession private constructor(
-    private val connection: UsbDeviceConnection,
-    private val usbInterface: UsbInterface,
+class SonyPtpSession internal constructor(
     private val transport: PtpTransport,
+    /** 释放 USB 接口与连接（单测里为空操作） */
+    private val releaseUsb: () -> Unit,
 ) {
     private var sessionOpen = false
 
@@ -117,8 +116,7 @@ class SonyPtpSession private constructor(
             sessionOpen = false
             runCatching { transport.transaction(OP_CLOSE_SESSION, timeoutMs = 1000) }
         }
-        runCatching { connection.releaseInterface(usbInterface) }
-        runCatching { connection.close() }
+        runCatching { releaseUsb() }
     }
 
     companion object {
@@ -188,7 +186,10 @@ class SonyPtpSession private constructor(
                 runCatching { connection.close() }
                 return null
             }
-            return SonyPtpSession(connection, intf, PtpTransport(connection, inEp, outEp))
+            return SonyPtpSession(PtpTransport(connection, inEp, outEp)) {
+                runCatching { connection.releaseInterface(intf) }
+                connection.close()
+            }
         }
 
         private fun findInterface(
