@@ -83,6 +83,7 @@ object PtpProbe {
                         " 数据=${prop.data?.joinToString(" ") { "%02X".format(it) } ?: "无"}",
                 )
 
+                session.startEventPump(::log)
                 log("试取实时取景帧（GetObject 0xFFFFC002）…")
                 var frameOk = false
                 for (attempt in 1..10) {
@@ -106,6 +107,7 @@ object PtpProbe {
                     Thread.sleep(300)
                 }
 
+                log("事件端点：已收到 ${session.eventCount} 个事件")
                 log("")
                 if (frameOk) {
                     log("诊断通过：可以在「输入源」里选择「索尼 Type-C PTP」看实时画面")

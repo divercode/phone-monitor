@@ -1,6 +1,6 @@
 # 开发进度快照（交接给另一台开发机 / DSH）
 
-> 更新时间：2026-12-02 · 版本 **v0.10.1**（versionCode 16）
+> 更新时间：2026-12-02 · 版本 **v0.11.0**（versionCode 17）
 > 仓库：<https://github.com/divercode/phone-monitor>（public，默认分支 `main`）
 > 最近 CI：构建 + 单测通过，APK 自动发布到 Release `apk-latest`
 
@@ -24,7 +24,7 @@
 | 测试图案 | ✅ | 无采集卡时彩条，用于管线自检 |
 | 系统相机测试源 | ✅ | 可选开关：Camera2 预览 → 同一套 GL 渲染；含传感器旋转 + 左右镜像修正 |
 | Type-C PTP 协议诊断 | ✅ | 设置里可跑：发现设备→权限→OpenSession→GetDeviceInfo→SDIO 握手→读 0xD221→试取一帧，逐步显示响应码 |
-| **索尼 Type-C PTP 实时取景** | 🧪 v0.10 | `ptp/PtpFrameSource`：GetObject(0xFFFFC002) → JPEG → 画到 SurfaceTexture，渲染层零改动；自动重连 + 严格 CloseSession；设置 → 输入源 三选一。**未真机验证** |
+| **索尼 Type-C PTP 实时取景** | 🧪 v0.11 | `ptp/PtpFrameSource`：取帧/解码双线程，GetObject(0xFFFFC002) → JPEG（复用 Bitmap）→ 画到 SurfaceTexture，渲染层零改动；自动重连 + 严格 CloseSession + 中断后 USB 复位；事件端点排空；状态栏显示 USB/解码耗时；插相机自动拉起并切 PTP。**未真机验证** |
 | HUD / 设置界面 | ✅ | 状态灯 + 帧率 + 图标按钮 + 快捷开关条；v0.4 重做 |
 | 桌面图标 | ✅ | 自适应/圆形/单色，程序化生成 |
 | 低延迟模式 | ✅ | 未压缩格式优先 + `eglSwapInterval=0` |
@@ -36,7 +36,7 @@
 | 项目 | 结论 | 证据 |
 |---|---|---|
 | 编译 | ✅ 通过 | GitHub Actions `assembleDebug` 成功 |
-| 单元测试 | ✅ 21 例通过 | `testDebugUnitTest`（LUT 解析/图集 12 + 取景解析 4 + 模拟索尼相机完整 PTP 会话 5） |
+| 单元测试 | ✅ 26 例通过 | `testDebugUnitTest`（LUT 12 + 取景解析 5 + 模拟索尼相机 PTP 会话/缓冲复用/事件 9） |
 | 静态自检 | ✅ 全绿 | `.tools/check_*.py` + `verify_lut_math.py` |
 | LUT 数学 | ✅ 误差 0.0020（8bit 量化极限） | `verify_lut_math.py` |
 | 真机 UVC 采集 | ⏳ **未验证** | 本开发机无采集卡/手机 |
@@ -60,7 +60,7 @@
 
 1. **真机验证 PTP 取景（v0.10）**：A7M4 设电脑遥控 → 输入源选索尼 Type-C PTP；
    失败时跑诊断并收集 `logcat -s PtpProbe PtpCameraSource`，按卡住的步骤调整握手。
-2. **M4.3 稳定性**：事件端点监听（0xC203）、取景帧率优化（解码复用 Bitmap）、对焦框叠加（v3.00）。
+2. **M4.3**：按真机日志调参（状态栏的 USB/解码耗时）；对焦框叠加（v3.00）；用 0xC203 事件驱动取景就绪。
 3. **M4.4 控制（可选）**：录制开关、ISO/快门显示。
 4. 真机验收：按 `docs/BUILD-CHECKLIST.md` 第 9 节逐项勾。
 5. 可选：M2 录制/推流、M3 波形/伪色。
@@ -69,7 +69,7 @@
 
 ## 6. 当前版本与发布
 
-- `versionCode 16` / `versionName 0.10.1`
+- `versionCode 17` / `versionName 0.11.0`
 - APK（公开直链，免登录）：
   `https://github.com/divercode/phone-monitor/releases/download/apk-latest/app-debug.apk`
 - 发布流程见 `docs/DEVELOPMENT.md` 第 4 节

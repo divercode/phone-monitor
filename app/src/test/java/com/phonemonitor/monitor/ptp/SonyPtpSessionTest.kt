@@ -17,7 +17,7 @@ class SonyPtpSessionTest {
     }
 
     private fun session(camera: FakeSonyCamera, released: BooleanArray = BooleanArray(1)) =
-        SonyPtpSession(PtpTransport(camera)) { released[0] = true }
+        SonyPtpSession(PtpTransport(camera), releaseUsb = { released[0] = true })
 
     @Test
     fun fullHandshakeThenLiveViewFrames() {
@@ -93,6 +93,84 @@ class SonyPtpSessionTest {
             assertEquals("packet=$packet size=$size", size, range.length)
             s.close()
         }
+    }
+
+    @Test
+    fun reusedOversizedBufferGivesExactFramesWithoutReallocation() {
+        val camera = FakeSonyCamera()
+        val s = session(camera)
+        assertTrue(s.openSession(::log))
+        assertTrue(s.handshake(::log))
+        // 取流线程的做法：一块比帧大的缓冲反复用，并且先填满垃圾，确认不会读到旧数据
+        val buffer = ByteArray(400_000) { 0x5A }
+        var requests = 0
+        repeat(4) {
+            val frame = s.getLiveViewObject { size ->
+                requests++
+                assertTrue(size <= buffer.size)
+                buffer
+            }
+            assertEquals(SonyPtpSession.RESPONSE_OK, frame.code)
+            assertTrue(frame.data === buffer)
+            assertEquals(8 + 200 + camera.jpeg.size + 64, frame.dataLength)
+            val range = SonyLiveView.locateJpeg(frame.data!!, frame.dataLength)!!
+            assertArrayEquals(camera.jpeg, buffer.copyOfRange(range.offset, range.offset + range.length))
+        }
+        assertEquals(4, requests)
+        // 普通事务不受影响，仍用独立数组
+        assertEquals(SonyPtpSession.RESPONSE_OK, s.liveViewStatus().code)
+        s.close()
+    }
+
+    @Test
+    fun bufferExactlyFrameSizeStillWorks() {
+        val camera = FakeSonyCamera(jpegSize = 70_001)
+        val s = session(camera)
+        assertTrue(s.openSession(::log))
+        assertTrue(s.handshake(::log))
+        // 缓冲刚好等于数据大小：尾部放不下按包对齐的读取，要走 scratch 中转
+        val frame = s.getLiveViewObject { size -> ByteArray(size) }
+        val range = SonyLiveView.locateJpeg(frame.data!!, frame.dataLength)!!
+        assertEquals(70_001, range.length)
+        s.close()
+    }
+
+    @Test
+    fun eventPumpDrainsEventsAndStopsOnClose() {
+        val camera = FakeSonyCamera()
+        val event = java.nio.ByteBuffer.allocate(16).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .putInt(16).putShort(4).putShort(0xC203.toShort()).putInt(0).putInt(0xD221).array()
+        val queue = java.util.concurrent.LinkedBlockingQueue(listOf(event, event, event))
+        var readsAfterClose = 0
+        var closed = false
+        val reader = { buf: ByteArray, timeout: Int ->
+            if (closed) readsAfterClose++
+            val e = queue.poll(timeout.toLong(), java.util.concurrent.TimeUnit.MILLISECONDS)
+            if (e == null) -1 else { System.arraycopy(e, 0, buf, 0, e.size); e.size }
+        }
+        val s = SonyPtpSession(PtpTransport(camera), {}, reader)
+        val lines = java.util.Collections.synchronizedList(mutableListOf<String>())
+        assertTrue(s.openSession { lines += it })
+        s.startEventPump { lines += it }
+        val deadline = System.currentTimeMillis() + 3000
+        while (s.eventCount < 3 && System.currentTimeMillis() < deadline) Thread.sleep(10)
+        assertEquals(3, s.eventCount)
+        assertTrue(lines.any { it.contains("0xC203") })
+        s.close()
+        closed = true
+        Thread.sleep(400)
+        assertEquals(0, readsAfterClose)
+        assertEquals(1, camera.closeCount)
+    }
+
+    @Test
+    fun parseEventReadsCodeAndParams() {
+        val buf = java.nio.ByteBuffer.allocate(64).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .putInt(20).putShort(4).putShort(0xC203.toShort()).putInt(7).putInt(0xD221).putInt(5)
+            .array()
+        val e = SonyPtpSession.parseEvent(buf, 64)
+        assertEquals(0xC203, e.code)
+        assertArrayEquals(intArrayOf(0xD221, 5), e.params)
     }
 
     @Test

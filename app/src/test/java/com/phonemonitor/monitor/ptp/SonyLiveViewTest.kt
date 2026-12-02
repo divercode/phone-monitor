@@ -52,6 +52,21 @@ class SonyLiveViewTest {
     }
 
     @Test
+    fun ignoresBytesBeyondValidLength() {
+        val offset = 8
+        val valid = le32(offset) + le32(jpeg.size) + jpeg
+        // 复用缓冲区：有效数据后面是上一帧残留的 JPEG 字节，不能被当作本帧
+        val buffer = valid + jpeg + ByteArray(100)
+        val range = SonyLiveView.locateJpeg(buffer, valid.size)!!
+        assertEquals(offset, range.offset)
+        assertEquals(jpeg.size, range.length)
+        // 头部声称的大小超出有效长度时不能越界采信
+        val truncated = le32(offset) + le32(jpeg.size + 50) + jpeg
+        val r2 = SonyLiveView.locateJpeg(truncated + ByteArray(200), truncated.size)!!
+        assertEquals(jpeg.size, r2.length)
+    }
+
+    @Test
     fun returnsNullWithoutJpeg() {
         assertNull(SonyLiveView.locateJpeg(ByteArray(0)))
         assertNull(SonyLiveView.locateJpeg(ByteArray(64)))

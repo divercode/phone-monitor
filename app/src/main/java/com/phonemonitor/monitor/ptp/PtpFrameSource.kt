@@ -7,22 +7,34 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
+import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
+import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import com.phonemonitor.monitor.uvc.FrameSource
+import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 索尼相机 Type-C PTP 实时取景输入源（相机 USB 连接模式 = 电脑遥控 / PC Remote）。
  *
- * 工作线程循环：发现相机 → USB 授权 → OpenSession → SDIO 握手
- *   → GetObject(0xFFFFC002) 取实时取景 JPEG → 解码 → 画到渲染器的 SurfaceTexture。
+ * 两条线程流水线：
+ *   取帧线程：发现相机 → USB 授权 → OpenSession → SDIO 握手 → 循环 GetObject(0xFFFFC002)
+ *   解码线程：JPEG 解码（复用 Bitmap）→ 画到渲染器的 SurfaceTexture
+ * USB 传下一帧的同时解码上一帧；解码跟不上时丢旧帧，保证显示的总是最新画面（低延迟优先）。
  *
  * 画到 SurfaceTexture（而不是新开 GL 2D 纹理路径）的好处：渲染层完全不变，
  * LUT / 峰值 / 斑马 / 网格 / 直方图 / 帧率统计全部直接复用。
  *
- * 实时取景带相机当前 Picture Profile（含 S-Log3），分辨率/帧率由相机决定。
- * 断线、超时、相机未就绪都会自动重连；任何退出路径都会 CloseSession，避免相机卡死。
+ * 断线、超时、相机未就绪都会自动重连；任何退出路径都会 CloseSession，避免相机卡死；
+ * 传输中途出错后下一次连接先复位 USB 管道。
  */
 class PtpFrameSource(context: Context) : FrameSource {
 
@@ -35,26 +47,32 @@ class PtpFrameSource(context: Context) : FrameSource {
     @Volatile
     private var surfaceTexture: SurfaceTexture? = null
 
-    @Volatile
-    private var running = false
+    /**
+     * 每次 start/stop 都换一代；工作线程只在自己那一代有效时继续。
+     * 这样 stop 后马上 start（例如诊断结束恢复取流）时，旧线程不会"复活"和新线程抢相机。
+     */
+    private val generation = AtomicInteger()
     private var worker: Thread? = null
 
     override fun start(callback: FrameSource.Callback) {
         this.callback = callback
-        if (running) return
-        running = true
+        if (worker != null) return
+        val gen = generation.incrementAndGet()
         callback.onStatus(FrameSource.Status.WAITING, "等待索尼相机（USB 模式 = 电脑遥控）…")
-        worker = Thread({ loop() }, "PtpFrameSource").apply { start() }
+        worker = Thread({ loop(gen) }, "PtpFrameSource").apply { start() }
     }
 
     override fun attach(surfaceTexture: SurfaceTexture) {
         this.surfaceTexture = surfaceTexture
     }
 
-    /** 不阻塞主线程：工作线程退出时自己 CloseSession；新会话会等旧会话释放 [SESSION_LOCK] */
+    /**
+     * 不阻塞主线程、也不 interrupt（避免打断进行中的 USB 事务导致管道错位）：
+     * 旧线程在当前帧结束后发现代数变了就自行 CloseSession 退出；
+     * 新会话会等旧会话释放 [SESSION_LOCK]。
+     */
     override fun stop() {
-        running = false
-        worker?.interrupt()
+        generation.incrementAndGet()
         worker = null
     }
 
@@ -64,62 +82,69 @@ class PtpFrameSource(context: Context) : FrameSource {
         surfaceTexture = null
     }
 
-    // ---------------------------------------------------------------- worker
+    private fun alive(gen: Int) = generation.get() == gen
 
-    private fun loop() {
+    // ---------------------------------------------------------------- 取帧线程
+
+    private fun loop(gen: Int) {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
         var permissionAsked = false
-        while (running) {
+        var needReset = false
+        while (alive(gen)) {
             try {
                 val device = SonyPtpSession.findSonyDevice(usbManager)
                 if (device == null) {
-                    status(FrameSource.Status.WAITING, "等待索尼相机（USB 模式 = 电脑遥控）…")
-                    sleep(1000)
+                    // 拔掉后重新插上要能再次弹权限框
+                    permissionAsked = false
+                    status(gen, FrameSource.Status.WAITING, "等待索尼相机（USB 模式 = 电脑遥控）…")
+                    pause(gen, 1000)
                     continue
                 }
                 if (!usbManager.hasPermission(device)) {
                     if (!permissionAsked) {
                         permissionAsked = true
-                        status(FrameSource.Status.WAITING, "请在弹窗中允许访问相机 USB")
+                        status(gen, FrameSource.Status.WAITING, "请在弹窗中允许访问相机 USB")
                         SonyPtpSession.requestPermission(appContext, usbManager, device)
                     } else {
-                        status(FrameSource.Status.ERROR, "未获得 USB 权限（重插相机可再次请求）")
-                        if (usbManager.deviceList.values.none { it.deviceName == device.deviceName }) {
-                            permissionAsked = false
-                        }
+                        status(gen, FrameSource.Status.ERROR, "未获得 USB 权限（拔插相机可再次请求）")
                     }
-                    sleep(500)
+                    pause(gen, 500)
                     continue
                 }
                 synchronized(SESSION_LOCK) {
-                    if (running) runSession(device)
+                    if (alive(gen)) {
+                        val reset = needReset
+                        needReset = false
+                        needReset = !runSession(gen, device, reset)
+                    }
                 }
-                if (running) sleep(RECONNECT_DELAY_MS)
-            } catch (_: InterruptedException) {
-                break
+                pause(gen, RECONNECT_DELAY_MS)
             } catch (t: Throwable) {
                 Log.e(TAG, "ptp loop", t)
-                status(FrameSource.Status.ERROR, "PTP 错误：${t.message}")
-                if (!sleepQuietly(RECONNECT_DELAY_MS)) break
+                needReset = true
+                status(gen, FrameSource.Status.ERROR, "PTP 错误：${t.message}，正在重连…")
+                pause(gen, RECONNECT_DELAY_MS)
             }
         }
-        releaseSurface()
+        Log.i(TAG, "worker gen=$gen exit")
     }
 
-    private fun runSession(device: android.hardware.usb.UsbDevice) {
-        status(FrameSource.Status.WAITING, "正在连接索尼相机…")
-        val session = SonyPtpSession.open(usbManager, device, ::log) ?: run {
-            status(FrameSource.Status.ERROR, "无法打开相机 USB 接口（被占用？）")
-            return
+    /** 返回 true = 正常结束；false = 传输中途出错（下次连接需要复位 USB 管道） */
+    private fun runSession(gen: Int, device: UsbDevice, reset: Boolean): Boolean {
+        status(gen, FrameSource.Status.WAITING, "正在连接索尼相机…")
+        val session = SonyPtpSession.open(usbManager, device, ::log, reset) ?: run {
+            status(gen, FrameSource.Status.ERROR, "无法打开相机 USB 接口（被占用？）")
+            return true
         }
         try {
             if (!session.openSession(::log)) {
-                status(FrameSource.Status.ERROR, "相机拒绝 PTP 会话：确认 USB 模式 = 电脑遥控")
-                return
+                status(gen, FrameSource.Status.ERROR, "相机拒绝 PTP 会话：确认 USB 模式 = 电脑遥控")
+                return true
             }
             session.getDeviceInfo(::log)
             if (!session.handshake(::log)) {
-                status(FrameSource.Status.ERROR, "索尼握手失败：确认 USB 模式 = 电脑遥控")
-                return
+                status(gen, FrameSource.Status.ERROR, "索尼握手失败：确认 USB 模式 = 电脑遥控")
+                return true
             }
             runCatching { session.liveViewStatus() }.onSuccess { resp ->
                 log(
@@ -127,69 +152,191 @@ class PtpFrameSource(context: Context) : FrameSource {
                         (resp.data?.joinToString(" ") { "%02X".format(it) } ?: "无"),
                 )
             }
-            status(FrameSource.Status.WAITING, "已连接，等待实时取景…")
-            streamFrames(session)
+            session.startEventPump(::log)
+            status(gen, FrameSource.Status.WAITING, "已连接，等待实时取景…")
+            streamFrames(gen, session)
+            return true
+        } catch (t: Throwable) {
+            Log.e(TAG, "session failed", t)
+            status(gen, FrameSource.Status.ERROR, "相机连接中断：${t.message}，正在重连…")
+            return false
         } finally {
             session.close()
             log("会话已关闭")
         }
     }
 
-    private fun streamFrames(session: SonyPtpSession) {
+    private class Frame(val buffer: ByteArray, val offset: Int, val length: Int)
+
+    private fun streamFrames(gen: Int, session: SonyPtpSession) {
+        // 3 块轮转缓冲：1 块在 USB 收、1 块排队、1 块在解码
+        val free = LinkedBlockingQueue<ByteArray>()
+        repeat(BUFFER_COUNT) { free.add(ByteArray(INITIAL_BUFFER_BYTES)) }
+        val ready = ArrayBlockingQueue<Frame>(1)
+        val stopDecoder = AtomicBoolean(false)
+        val stats = Stats()
+        val decoder = Thread(
+            { decodeLoop(gen, free, ready, stopDecoder, stats) },
+            "PtpDecoder",
+        ).apply { start() }
+
         var failures = 0
-        var lastW = 0
-        var lastH = 0
-        var previous: Bitmap? = null
-        val options = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
         try {
-            while (running) {
-                val resp = session.getLiveViewObject()
+            while (alive(gen)) {
+                var taken: ByteArray? = null
+                val t0 = SystemClock.elapsedRealtimeNanos()
+                val resp = session.getLiveViewObject { size ->
+                    var b = free.poll(FREE_WAIT_MS, TimeUnit.MILLISECONDS)
+                    if (b == null || b.size < size) {
+                        // 解码卡住或帧变大：换一块更大的（多留余量，避免反复扩容）
+                        b = ByteArray(size + size / 4 + 4096)
+                    }
+                    taken = b
+                    b
+                }
                 val data = resp.data
                 val range = if (resp.code == SonyPtpSession.RESPONSE_OK && data != null) {
-                    SonyLiveView.locateJpeg(data)
+                    SonyLiveView.locateJpeg(data, resp.dataLength)
                 } else {
                     null
                 }
-                val bitmap = if (data != null && range != null) {
-                    BitmapFactory.decodeByteArray(data, range.offset, range.length, options)
-                } else {
-                    null
-                }
-                if (bitmap == null) {
+                if (data == null || range == null) {
+                    taken?.let { free.offer(it) }
                     failures++
                     if (failures == 1 || failures % 20 == 0) {
                         log(
                             "取景帧无效 响应=0x${SonyPtpSession.hex(resp.code)}" +
                                 "（${SonyPtpSession.responseHint(resp.code)}）" +
-                                " 数据 ${data?.size ?: 0} 字节",
+                                " 数据 ${resp.dataLength} 字节",
                         )
                     }
                     if (failures >= MAX_CONSECUTIVE_FAILURES) {
-                        status(FrameSource.Status.ERROR, "相机不出实时取景，正在重连…")
+                        status(gen, FrameSource.Status.ERROR, "相机不出实时取景，正在重连…")
                         return
                     }
-                    sleep(100)
+                    pause(gen, 100)
                     continue
                 }
                 failures = 0
+                stats.fetchNanos.addAndGet(SystemClock.elapsedRealtimeNanos() - t0)
+                stats.fetchCount.incrementAndGet()
+                stats.bytes.addAndGet(range.length.toLong())
+
+                // 只保留最新一帧：解码没跟上就丢掉排队的旧帧
+                ready.poll()?.let {
+                    free.offer(it.buffer)
+                    stats.dropped.incrementAndGet()
+                }
+                ready.offer(Frame(data, range.offset, range.length))
+            }
+        } finally {
+            stopDecoder.set(true)
+            decoder.join(2000)
+        }
+    }
+
+    // ---------------------------------------------------------------- 解码线程
+
+    private class Stats {
+        val fetchNanos = AtomicLong()
+        val fetchCount = AtomicInteger()
+        val bytes = AtomicLong()
+        val dropped = AtomicInteger()
+    }
+
+    private fun decodeLoop(
+        gen: Int,
+        free: LinkedBlockingQueue<ByteArray>,
+        ready: ArrayBlockingQueue<Frame>,
+        stop: AtomicBoolean,
+        stats: Stats,
+    ) {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+        // 两个 Bitmap 乒乓复用：画 A 的同时下一帧解码进 B，避免每帧分配 ~3MB 引发 GC 卡顿
+        val bitmaps = arrayOfNulls<Bitmap>(2)
+        var index = 0
+        var lastW = 0
+        var lastH = 0
+        var decodeNanos = 0L
+        var decoded = 0
+        var windowStart = SystemClock.elapsedRealtime()
+        try {
+            while (!stop.get() && alive(gen)) {
+                val frame = ready.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                val t0 = SystemClock.elapsedRealtimeNanos()
+                val bitmap = try {
+                    decode(frame, bitmaps[index])
+                } finally {
+                    free.offer(frame.buffer)
+                }
+                if (bitmap == null) continue
+                if (bitmaps[index] !== bitmap) {
+                    bitmaps[index]?.recycle()
+                    bitmaps[index] = bitmap
+                }
+                index = index xor 1
 
                 if (bitmap.width != lastW || bitmap.height != lastH) {
                     lastW = bitmap.width
                     lastH = bitmap.height
                     surfaceTexture?.setDefaultBufferSize(lastW, lastH)
                     callback?.onPreviewSize(lastW, lastH)
-                    status(FrameSource.Status.CONNECTED, "索尼 PTP 实时取景 ${lastW}x$lastH")
+                    status(gen, FrameSource.Status.CONNECTED, "索尼 PTP 实时取景 ${lastW}x$lastH")
                 }
                 draw(bitmap)
-                previous?.recycle()
-                previous = bitmap
+                decodeNanos += SystemClock.elapsedRealtimeNanos() - t0
+                decoded++
+
+                // 每秒把 USB/解码耗时写进状态栏，真机排查延迟时一眼看出瓶颈
+                val now = SystemClock.elapsedRealtime()
+                if (now - windowStart >= 1000 && decoded > 0) {
+                    val fetches = stats.fetchCount.getAndSet(0)
+                    val fetchMs = if (fetches > 0) stats.fetchNanos.getAndSet(0) / 1e6 / fetches else 0.0
+                    val kb = if (fetches > 0) stats.bytes.getAndSet(0) / 1024.0 / fetches else 0.0
+                    val dropped = stats.dropped.getAndSet(0)
+                    status(
+                        gen,
+                        FrameSource.Status.CONNECTED,
+                        String.format(
+                            Locale.US,
+                            "索尼 PTP %dx%d · USB %.0fms · 解码 %.0fms · %.0fKB%s",
+                            lastW, lastH, fetchMs, decodeNanos / 1e6 / decoded, kb,
+                            if (dropped > 0) " · 丢$dropped" else "",
+                        ),
+                    )
+                    decodeNanos = 0
+                    decoded = 0
+                    windowStart = now
+                }
             }
+        } catch (_: InterruptedException) {
+            // 退出
+        } catch (t: Throwable) {
+            Log.e(TAG, "decoder", t)
         } finally {
-            previous?.recycle()
+            releaseSurface()
+            bitmaps.forEach { it?.recycle() }
         }
     }
 
-    // ---------------------------------------------------------------- surface
+    /** 尽量解码进 [reuse]（inBitmap）；尺寸不合适或失败时退回新分配 */
+    private fun decode(frame: Frame, reuse: Bitmap?): Bitmap? {
+        val options = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inMutable = true
+            inBitmap = reuse?.takeIf { !it.isRecycled }
+        }
+        val first = try {
+            BitmapFactory.decodeByteArray(frame.buffer, frame.offset, frame.length, options)
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+        if (first != null || options.inBitmap == null) return first
+        options.inBitmap = null
+        return BitmapFactory.decodeByteArray(frame.buffer, frame.offset, frame.length, options)
+    }
+
+    // ---------------------------------------------------------------- surface（仅解码线程访问）
 
     private var surface: Surface? = null
     private var surfaceOwner: SurfaceTexture? = null
@@ -231,8 +378,9 @@ class PtpFrameSource(context: Context) : FrameSource {
 
     private var lastStatus: String? = null
 
-    private fun status(status: FrameSource.Status, message: String) {
-        if (!running) return
+    @Synchronized
+    private fun status(gen: Int, status: FrameSource.Status, message: String) {
+        if (!alive(gen)) return
         val key = "$status|$message"
         if (key == lastStatus) return
         lastStatus = key
@@ -241,20 +389,25 @@ class PtpFrameSource(context: Context) : FrameSource {
 
     private fun log(message: String) = Log.i(TAG, message)
 
-    private fun sleep(ms: Long) = Thread.sleep(ms)
-
-    private fun sleepQuietly(ms: Long): Boolean =
-        try {
-            Thread.sleep(ms)
-            true
-        } catch (_: InterruptedException) {
-            false
+    /** 分段睡眠，stop 后最多 100ms 就能退出 */
+    private fun pause(gen: Int, ms: Long) {
+        var left = ms
+        while (left > 0 && alive(gen)) {
+            val step = minOf(left, 100L)
+            SystemClock.sleep(step)
+            left -= step
         }
+    }
 
     companion object {
         private const val TAG = "PtpCameraSource"
         private const val RECONNECT_DELAY_MS = 1500L
         private const val MAX_CONSECUTIVE_FAILURES = 60
+        private const val BUFFER_COUNT = 3
+        private const val INITIAL_BUFFER_BYTES = 512 * 1024
+        private const val FREE_WAIT_MS = 300L
+
+        const val SONY_VENDOR_ID = SonyPtpSession.SONY_VENDOR_ID
 
         /** 同一时刻只允许一个 PTP 会话（取流与诊断共用），保证旧会话 CloseSession 后再开新的 */
         val SESSION_LOCK = Any()

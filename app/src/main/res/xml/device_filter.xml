@@ -3,9 +3,13 @@
   自动拉起本 App 的 USB 设备匹配规则：只匹配标准 UVC 视频类设备（HDMI 采集卡）。
 
   注意：相机「USB 串流 / USB Streaming」虽然也是 UVC，但该模式会禁用 Picture Profile
-  （没有 S-Log3），本项目不采用这种输入方式，因此不再按索尼 vendor-id 自动拉起。
-  相机若要接入，请用 Type-C PTP/PC Remote（M4 实现）或 HDMI 采集卡。
+  （没有 S-Log3），本项目不采用这种输入方式，因此不按索尼 vendor-id + UVC 自动拉起。
+
+  第二条只匹配「索尼 + 静态图像类(6)」= 相机 USB 模式为电脑遥控(PC Remote/PTP)；
+  串流模式只有视频类(14)接口，不会命中。用户勾选"默认打开"后系统会直接授予 USB 权限。
+  vendor-id 1356 = 0x054C（Sony）
 -->
 <resources>
     <usb-device class="14" />
+    <usb-device vendor-id="1356" class="6" />
 </resources>

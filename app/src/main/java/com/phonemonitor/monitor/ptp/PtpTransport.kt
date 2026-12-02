@@ -5,8 +5,19 @@ import android.hardware.usb.UsbEndpoint
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-/** PTP 响应容器 */
-class PtpResponse(val code: Int, val params: IntArray, val data: ByteArray?)
+/**
+ * PTP 响应。[data] 可能是调用方提供的复用缓冲区（比实际数据大），
+ * 有效长度以 [dataLength] 为准。
+ */
+class PtpResponse(
+    val code: Int,
+    val params: IntArray,
+    val data: ByteArray?,
+    val dataLength: Int = data?.size ?: 0,
+)
+
+/** 给数据阶段提供缓冲区：参数是需要的字节数，返回容量不小于它的数组 */
+typealias DataBufferProvider = (Int) -> ByteArray
 
 /** USB bulk 收发抽象：真机用 [UsbBulkPipe]，单测用模拟相机 */
 interface BulkPipe {
@@ -63,20 +74,25 @@ class PtpTransport(private val pipe: BulkPipe) {
         params: IntArray = IntArray(0),
         dataOut: ByteArray? = null,
         timeoutMs: Int = TIMEOUT_MS,
+        dataBuffer: DataBufferProvider? = null,
     ): PtpResponse {
         val tid = ++transactionId
         writeCommand(code, params, tid)
         if (dataOut != null) writeData(code, tid, dataOut)
 
         var data: ByteArray? = null
+        var dataLength = 0
         repeat(MAX_CONTAINERS_PER_TRANSACTION) {
-            val container = readContainer(timeoutMs)
+            val container = readContainer(timeoutMs, dataBuffer)
             when (container.type) {
-                TYPE_DATA -> data = container.payload
+                TYPE_DATA -> {
+                    data = container.payload
+                    dataLength = container.size
+                }
                 TYPE_RESPONSE -> {
                     // 事务 ID 对不上的是上一个事务的迟到响应，丢弃继续读
                     if (container.transactionId == tid) {
-                        return PtpResponse(container.code, container.params, data)
+                        return PtpResponse(container.code, container.params, data, dataLength)
                     }
                 }
                 else -> error(
@@ -127,7 +143,7 @@ class PtpTransport(private val pipe: BulkPipe) {
 
     // ---------------------------------------------------------------- read
 
-    private fun readContainer(timeoutMs: Int): Container {
+    private fun readContainer(timeoutMs: Int, dataBuffer: DataBufferProvider?): Container {
         // 第一段：至少要拿到 12 字节容器头
         var n: Int
         val carried = pending
@@ -154,7 +170,14 @@ class PtpTransport(private val pipe: BulkPipe) {
         check(length >= HEADER.toLong() && length <= MAX_CONTAINER) { "PTP 容器长度非法: $length" }
 
         val payloadSize = (length - HEADER).toInt()
-        val payload = ByteArray(payloadSize)
+        // 数据容器优先用调用方的复用缓冲（实时取景每帧 ~150KB，避免反复分配）
+        val payload = if (type == TYPE_DATA && dataBuffer != null) {
+            dataBuffer(payloadSize).also {
+                check(it.size >= payloadSize) { "缓冲区太小：${it.size} < $payloadSize" }
+            }
+        } else {
+            ByteArray(payloadSize)
+        }
         var got = minOf(n - HEADER, payloadSize)
         System.arraycopy(scratch, HEADER, payload, 0, got)
         if (n - HEADER > payloadSize) {
@@ -164,12 +187,16 @@ class PtpTransport(private val pipe: BulkPipe) {
         while (got < payloadSize) {
             val remaining = payloadSize - got
             val want = minOf(CHUNK, roundUpToPacket(remaining))
-            val read = pipe.read(scratch, 0, want, timeoutMs)
+            // 目标数组放得下按包对齐的长度就直接读进去，省一次拷贝；否则经 scratch 中转
+            val direct = payload.size - got >= want
+            val target = if (direct) payload else scratch
+            val offset = if (direct) got else 0
+            val read = pipe.read(target, offset, want, timeoutMs)
             check(read > 0) { "USB 读取失败（需要 $payloadSize 字节，已读 $got，返回 $read）" }
             val take = minOf(read, remaining)
-            System.arraycopy(scratch, 0, payload, got, take)
+            if (!direct) System.arraycopy(scratch, 0, payload, got, take)
+            if (read > take) pending = target.copyOfRange(offset + take, offset + read)
             got += take
-            if (read > take) pending = scratch.copyOfRange(take, read)
         }
 
         val params = if (type == TYPE_RESPONSE && payloadSize >= 4) {
@@ -178,7 +205,7 @@ class PtpTransport(private val pipe: BulkPipe) {
         } else {
             IntArray(0)
         }
-        return Container(type, code, tid, payload, params)
+        return Container(type, code, tid, payload, payloadSize, params)
     }
 
     private fun roundUpToPacket(size: Int): Int = ((size + inPacket - 1) / inPacket) * inPacket
@@ -188,6 +215,7 @@ class PtpTransport(private val pipe: BulkPipe) {
         val code: Int,
         val transactionId: Int,
         val payload: ByteArray,
+        val size: Int,
         val params: IntArray,
     )
 

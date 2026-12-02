@@ -27,7 +27,7 @@ cd phone-monitor
 **命令行（已装 Android SDK + Gradle 8.7）**
 
 ```bash
-gradle testDebugUnitTest   # 21 个纯 JVM 用例（含模拟索尼相机 PTP 会话）
+gradle testDebugUnitTest   # 26 个纯 JVM 用例（含模拟索尼相机 PTP 会话）
 gradle assembleDebug       # 产物 app/build/outputs/apk/debug/app-debug.apk
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
@@ -122,7 +122,8 @@ python .tools/check_docs.py       # 文档相对链接与仓库路径
 
 1. **UVC 库**：只能用 `com.herohan:UVCAndroid`；旧库依赖已下架构件，Gradle 必挂。
 2. **相机 USB Streaming（UVC）不支持 Log**：索尼文档明确 PP 被禁用，所以该输入已移除；
-   不要在 `device_filter` 里重新加索尼 vendor-id 自动拉起。
+   不要在 `device_filter` 里按索尼 vendor-id + UVC 自动拉起。v0.11 起有一条
+   `vendor-id=1356(0x054C) + class=6` 规则，只匹配电脑遥控(PTP)模式，拉起后自动切到 PTP 输入。
 3. **LUT 两类**：`assets/luts` = 内置只读不可删；`filesDir/luts` = 用户可删。
    `LutStore.deleteUserLut()` 对内置直接拒绝，UI 删除列表只列用户 LUT。
 4. **索尼官方 LUT 版权**：内置文件头为 `Copyright 2023 SONY`；公开仓库/Release 属再分发，
@@ -152,6 +153,11 @@ python .tools/check_docs.py       # 文档相对链接与仓库路径
 画到渲染器已有的 SurfaceTexture，渲染层零改动、所有叠加复用。握手顺序按索尼文档：
 `SDIO_Connect(1) → (2) → SDIO_GetExtDeviceInfo → (3)`。取流与诊断用 `PtpFrameSource.SESSION_LOCK`
 互斥，保证旧会话 CloseSession 之后才开新会话。
+
+v0.11 取流结构：取帧线程（USB）与解码线程（JPEG → Surface）用 1 格队列衔接，解码跟不上时丢旧帧；
+3 块轮转缓冲经 `DataBufferProvider` 交给传输层直接读入；`stop()` 只递增代数（generation），
+不 interrupt，避免打断进行中的 USB 事务；传输中断后的下一次 `open(reset=true)` 先做
+PTP Device Reset(0x66) + 清端点 HALT，并总是排空 IN 端点残留；事件端点由 `startEventPump` 后台读取。
 
 风险：机型/固件差异、Android USB 权限、手机给相机供电；**会话未关闭会卡死相机需断电**。
 

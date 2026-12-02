@@ -113,6 +113,7 @@ class MonitorRenderer(
         uploadedLut = null
         histFbo = 0
         histTex = 0
+        histPending = false
 
         val prog = GlProgram(Shaders.VERTEX, Shaders.FRAGMENT)
         program = prog
@@ -168,8 +169,12 @@ class MonitorRenderer(
         drawScene(viewportW, viewportH, overlays = true, testPattern = !hasRealSource())
 
         frameCounter++
-        if (settings.histogram && frameCounter % 10 == 0) {
-            drawHistogramPass(st)
+        // 直方图分两帧：本帧只画到小 FBO，下一帧再读回。
+        // 同一帧画完立刻 glReadPixels 会强制等 GPU 跑完整条流水线，导致掉帧。
+        if (histPending) {
+            readHistogram()
+        } else if (settings.histogram && frameCounter % 10 == 0) {
+            drawHistogramPass()
         }
 
         // 帧率统计（供 HUD 显示，帮助判断采集卡实际出帧能力）
@@ -298,11 +303,24 @@ class MonitorRenderer(
 
     // ---------------------------------------------------------------- histogram
 
-    private fun drawHistogramPass(st: SurfaceTexture) {
-        ensureHistTarget()
+    /** 上一帧已画好直方图 FBO、等待读回 */
+    private var histPending = false
 
+    private fun drawHistogramPass() {
+        ensureHistTarget()
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, histFbo)
         drawScene(histW, histH, overlays = false, testPattern = !hasRealSource())
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        histPending = true
+        // RENDERMODE_WHEN_DIRTY：确保下一帧会来，把结果读回
+        requestRender()
+    }
+
+    private fun readHistogram() {
+        histPending = false
+        if (histFbo == 0) return
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, histFbo)
+        histPixels.rewind()
         GLES20.glReadPixels(
             0, 0, histW, histH,
             GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, histPixels,

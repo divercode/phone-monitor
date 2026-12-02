@@ -24,8 +24,64 @@ class SonyPtpSession internal constructor(
     private val transport: PtpTransport,
     /** 释放 USB 接口与连接（单测里为空操作） */
     private val releaseUsb: () -> Unit,
+    /**
+     * 读事件端点（interrupt IN）：(缓冲, 超时ms) → 字节数，≤0 表示没有事件。
+     * 没有事件端点时为 null。
+     */
+    private val readEvent: ((ByteArray, Int) -> Int)? = null,
 ) {
+    /** PTP 事件（来自 interrupt 端点） */
+    class Event(val code: Int, val params: IntArray)
+
     private var sessionOpen = false
+    private var eventThread: Thread? = null
+
+    @Volatile
+    private var eventsRunning = false
+
+    /** 收到的事件总数（诊断用） */
+    @Volatile
+    var eventCount = 0
+        private set
+
+    /**
+     * 后台持续读取事件端点。相机的事件队列不被读走时，个别固件会停发实时取景；
+     * 顺便把 0xC203（属性变化）里的 0xD221 取景状态变化记进日志。
+     */
+    fun startEventPump(log: (String) -> Unit) {
+        val reader = readEvent ?: return
+        if (eventThread != null) return
+        eventsRunning = true
+        eventThread = Thread({
+            val buf = ByteArray(1024)
+            while (eventsRunning) {
+                val n = runCatching { reader(buf, EVENT_POLL_MS) }.getOrDefault(-1)
+                if (!eventsRunning) break
+                if (n < 12) {
+                    if (n < 0) Thread.sleep(20) // 超时或无数据，稍等再读
+                    continue
+                }
+                eventCount++
+                val event = parseEvent(buf, n)
+                if (event.code == EVENT_PROPERTY_CHANGED &&
+                    event.params.contains(PROP_LIVE_VIEW_STATUS)
+                ) {
+                    log("事件：实时取景状态变化（0xC203 / 0xD221）")
+                } else if (eventCount <= 5) {
+                    log("事件 0x${hex(event.code)} 参数=${event.params.joinToString { "0x" + Integer.toHexString(it) }}")
+                }
+            }
+        }, "PtpEvents").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun stopEventPump() {
+        eventsRunning = false
+        eventThread?.join((EVENT_POLL_MS + 300).toLong())
+        eventThread = null
+    }
 
     /** OpenSession；遇到"会话已打开"（上次异常退出的残留）会先关再开一次 */
     fun openSession(log: (String) -> Unit): Boolean {
@@ -103,15 +159,17 @@ class SonyPtpSession internal constructor(
      * 取一帧实时取景对象。返回的 [PtpResponse.data] 用 [SonyLiveView.locateJpeg] 解析；
      * 响应码不是 OK（例如相机还没准备好）时 data 可能为空，调用方稍后重试即可。
      */
-    fun getLiveViewObject(): PtpResponse =
+    fun getLiveViewObject(dataBuffer: DataBufferProvider? = null): PtpResponse =
         transport.transaction(
             OP_GET_OBJECT,
             intArrayOf(HANDLE_LIVE_VIEW),
             timeoutMs = LIVE_VIEW_TIMEOUT_MS,
+            dataBuffer = dataBuffer,
         )
 
     /** 关会话 + 释放接口 + 关连接。任何路径（含异常/拔线）都要走到这里 */
     fun close() {
+        stopEventPump()
         if (sessionOpen) {
             sessionOpen = false
             runCatching { transport.transaction(OP_CLOSE_SESSION, timeoutMs = 1000) }
@@ -121,6 +179,20 @@ class SonyPtpSession internal constructor(
 
     companion object {
         const val SONY_VENDOR_ID = 0x054C
+
+        private const val EVENT_POLL_MS = 300
+        const val EVENT_PROPERTY_CHANGED = 0xC203
+
+        /** 解析事件容器：12 字节头（长度/类型 4/事件码/事务 ID）+ 最多 3 个 u32 参数 */
+        fun parseEvent(buf: ByteArray, n: Int): Event {
+            val bb = java.nio.ByteBuffer.wrap(buf, 0, n).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            val length = minOf(bb.int, n)
+            bb.short // type
+            val code = bb.short.toInt() and 0xFFFF
+            bb.int // transaction id
+            val count = ((length - 12).coerceAtLeast(0) / 4).coerceAtMost(3)
+            return Event(code, IntArray(count) { bb.int })
+        }
 
         const val RESPONSE_OK = 0x2001
         private const val RESPONSE_DEVICE_BUSY = 0x2019
@@ -165,6 +237,8 @@ class SonyPtpSession internal constructor(
             manager: UsbManager,
             device: UsbDevice,
             log: (String) -> Unit,
+            /** 上次会话异常中断时为 true：先做 PTP 设备复位 + 清端点 HALT */
+            reset: Boolean = false,
         ): SonyPtpSession? {
             val resolved = findInterface(device)
             if (resolved == null) {
@@ -172,6 +246,9 @@ class SonyPtpSession internal constructor(
                 return null
             }
             val (intf, inEp, outEp) = resolved
+            val eventEp = (0 until intf.endpointCount).map { intf.getEndpoint(it) }.firstOrNull {
+                it.type == UsbConstants.USB_ENDPOINT_XFER_INT && it.direction == UsbConstants.USB_DIR_IN
+            }
             log(
                 "使用接口 #${intf.id} class=${intf.interfaceClass} " +
                     "subclass=${intf.interfaceSubclass} protocol=${intf.interfaceProtocol}",
@@ -186,10 +263,35 @@ class SonyPtpSession internal constructor(
                 runCatching { connection.close() }
                 return null
             }
-            return SonyPtpSession(PtpTransport(connection, inEp, outEp)) {
-                runCatching { connection.releaseInterface(intf) }
-                connection.close()
+            if (reset) {
+                log("上次传输中断，复位 USB PTP 管道…")
+                // PTP over USB 类请求 Device Reset (0x66)；再清两个 bulk 端点的 HALT
+                connection.controlTransfer(0x21, 0x66, 0, intf.id, null, 0, 1000)
+                for (ep in listOf(inEp, outEp)) {
+                    connection.controlTransfer(0x02, 0x01, 0, ep.address, null, 0, 1000)
+                }
             }
+            // 排空 IN 端点里上次残留的半截容器，否则第一个事务会读到垃圾数据
+            val drain = ByteArray(16384)
+            var drained = 0
+            for (i in 0 until 16) {
+                val n = connection.bulkTransfer(inEp, drain, drain.size, 30)
+                if (n <= 0) break
+                drained += n
+            }
+            if (drained > 0) log("已丢弃残留数据 $drained 字节")
+            // bulkTransfer 对 interrupt 端点同样可用，且与 bulk 端点的读写可以并发
+            val readEvent: ((ByteArray, Int) -> Int)? = eventEp?.let { ep ->
+                { buf: ByteArray, timeout: Int -> connection.bulkTransfer(ep, buf, buf.size, timeout) }
+            }
+            return SonyPtpSession(
+                PtpTransport(connection, inEp, outEp),
+                releaseUsb = {
+                    runCatching { connection.releaseInterface(intf) }
+                    connection.close()
+                },
+                readEvent = readEvent,
+            )
         }
 
         private fun findInterface(

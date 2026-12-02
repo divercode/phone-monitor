@@ -27,7 +27,8 @@ python .tools\push_to_github.py --repo git@github.com:divercode/phone-monitor.gi
 
 | versionName | versionCode | 内容 |
 |---|---|---|
-| 0.10.1 | 16 | PTP 传输层抽象 BulkPipe；新增模拟索尼相机单测（握手顺序、150KB 取景帧、ZLP、残留会话、CloseSession），单测 12→21 例（当前） |
+| 0.11.0 | 17 | PTP 取流优化与修复：取帧/解码双线程流水线、Bitmap 与缓冲复用、直接读入免拷贝、传输中断后 USB 复位+排空、事件端点排空；修复拒绝权限后重插不再询问、诊断后恢复取流时旧线程复活；HUD 显示 USB/解码耗时；插入电脑遥控模式索尼相机自动拉起并切 PTP；直方图读回错帧（当前） |
+| 0.10.1 | 16 | PTP 传输层抽象 BulkPipe；新增模拟索尼相机单测（握手顺序、150KB 取景帧、ZLP、残留会话、CloseSession），单测 12→21 例 |
 | 0.10.0 | 15 | 索尼 Type-C PTP 实时取景输入（GetObject 0xFFFFC002 → JPEG → SurfaceTexture，复用全部 LUT/叠加）；输入源三选一；PTP 传输支持大数据阶段；诊断试取一帧 |
 | 0.9.1 | 14 | PTP 诊断增强：事务 ID 从 0 开始、异常时 CloseSession 防卡死、打印 USB 拓扑 + 响应码解释、设备忙重试 |
 | 0.9.0 | 13 | 新增 Type-C PTP 协议诊断（OpenSession/GetDeviceInfo/SDIO 握手/0xD221），为 M4.2 取流铺路 |

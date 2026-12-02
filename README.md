@@ -5,7 +5,7 @@
 
 ## 当前版本
 
-- **v0.10.1（versionCode 16）**：PTP 协议加模拟相机单测；**v0.10.0**：新增**索尼 Type-C PTP 实时取景输入**（相机 USB 模式 = 电脑遥控，带 S-Log3，一根线不用采集卡）——设置 → 输入源 → 索尼 Type-C PTP（实验，待真机验证）
+- **v0.11.0（versionCode 17）**：PTP 取景提速（取帧/解码并行、内存复用）、断线复位、插相机自动切 PTP、状态栏显示 USB/解码耗时；**v0.10.0**：新增**索尼 Type-C PTP 实时取景输入**（相机 USB 模式 = 电脑遥控，带 S-Log3，一根线不用采集卡）——设置 → 输入源 → 索尼 Type-C PTP（实验，待真机验证）
 - **发版规则：每次更新必须同时递增 `versionCode` 与 `versionName`**，见
   [docs/RELEASING.md](docs/RELEASING.md)；App 内「设置」底部可看到当前版本
 - 直接下载最新包：GitHub Release `apk-latest`（公开，无需登录）

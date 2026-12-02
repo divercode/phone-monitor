@@ -8,8 +8,11 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.SurfaceTexture
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.opengl.GLSurfaceView
+import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.text.TextUtils
@@ -147,6 +150,8 @@ class MainActivity : AppCompatActivity() {
         hideSystemUi()
 
         settings = MonitorSettings(this)
+        // 插上电脑遥控模式的索尼相机拉起本 App 时，直接切到 PTP 输入
+        if (isSonyPtpAttach(intent)) settings.inputSource = MonitorSettings.SOURCE_PTP
         lutStore = LutStore(this)
         currentLut = lutStore.selectedName?.let { lutStore.load(it) }
 
@@ -186,6 +191,31 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ------------------------------------------------------------- lifecycle
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (isSonyPtpAttach(intent) && settings.inputSource != MonitorSettings.SOURCE_PTP) {
+            settings.inputSource = MonitorSettings.SOURCE_PTP
+            rebuildSource()
+            toast("检测到索尼相机（电脑遥控模式），已切换到 Type-C PTP")
+        }
+    }
+
+    /** USB 插入广播里的设备是不是电脑遥控(PTP)模式的索尼相机 */
+    private fun isSonyPtpAttach(intent: Intent?): Boolean {
+        if (intent?.action != UsbManager.ACTION_USB_DEVICE_ATTACHED) return false
+        val device: UsbDevice = (
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+            }
+            ) ?: return false
+        if (device.vendorId != PtpFrameSource.SONY_VENDOR_ID) return false
+        return (0 until device.interfaceCount).any { device.getInterface(it).interfaceClass == 6 }
+    }
 
     override fun onResume() {
         super.onResume()
