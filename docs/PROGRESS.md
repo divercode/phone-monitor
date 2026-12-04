@@ -1,6 +1,6 @@
 # 开发进度快照（交接给另一台开发机 / DSH）
 
-> 更新时间：2026-12-02 · 版本 **v0.11.0**（versionCode 17）
+> 更新时间：2026-12-04 · 版本 **v0.12.0**（versionCode 18）
 > 仓库：<https://github.com/divercode/phone-monitor>（public，默认分支 `main`）
 > 最近 CI：构建 + 单测通过，APK 自动发布到 Release `apk-latest`
 
@@ -19,7 +19,12 @@
 | 用户 LUT 导入/删除 | ✅ | 导入到 `filesDir/luts`，可删除；删除当前使用的会自动关闭 LUT |
 | 峰值对焦 / 斑马纹 | ✅ | 阈值可调 |
 | 构图网格 / 安全框 | ✅ | 三分线 + 中心十字 + 10% 安全框 |
-| 直方图 | ✅ | 160×90 离屏渲染 + glReadPixels |
+| 直方图 | ✅ | 亮度 / RGB 三通道；256×144 离屏渲染 + glReadPixels，后台线程统计 |
+| 伪色 | ✅ v0.12 | 256×1 查找表纹理；刻度二选一：IRE（显示画面）/ S-Log3 档位（原始信号，18% 中灰 = 0 档，≥92 IRE 判削波）；左下角图例 |
+| 波形示波器 | ✅ v0.12 | 亮度 / RGB 分量并排 / RGB 叠加，0~100 IRE 刻度 |
+| 矢量示波器 | ✅ v0.12 | Rec.709 Cb/Cr 分布，75% 彩条色靶 + 肤色线 |
+| 示波器测量点 | ✅ v0.12 | 可选 LUT 前（原始 Log）或 LUT 后（显示画面） |
+| **索尼 PTP 相机控制** | 🧪 v0.12 | `ptp/SonyCameraController`：0x9209 读全部属性（每 500ms），0x9205 写绝对值、被拒时 0x9207 步进；录像键 0xD2C8；触摸对焦 0xD2DC（640×480 坐标）+ 半按 0xD2C1；左侧面板显示 REC/ISO/快门/光圈/曝光补偿/白平衡/电量。**未真机验证** |
 | 变形宽银幕 | ✅ | ×1.33 / ×2.0 |
 | 测试图案 | ✅ | 无采集卡时彩条，用于管线自检 |
 | 系统相机测试源 | ✅ | 可选开关：Camera2 预览 → 同一套 GL 渲染；含传感器旋转 + 左右镜像修正 |
@@ -36,12 +41,13 @@
 | 项目 | 结论 | 证据 |
 |---|---|---|
 | 编译 | ✅ 通过 | GitHub Actions `assembleDebug` 成功 |
-| 单元测试 | ✅ 26 例通过 | `testDebugUnitTest`（LUT 12 + 取景解析 5 + 模拟索尼相机 PTP 会话/缓冲复用/事件 9） |
+| 单元测试 | ✅ 49 例 | `testDebugUnitTest`（LUT 12 + 取景解析 5 + PTP 会话 9 + 伪色 7 + 示波器 5 + 属性解析/格式 4 + 相机控制 7） |
 | 静态自检 | ✅ 全绿 | `.tools/check_*.py` + `verify_lut_math.py` |
 | LUT 数学 | ✅ 误差 0.0020（8bit 量化极限） | `verify_lut_math.py` |
 | 真机 UVC 采集 | ⏳ **未验证** | 本开发机无采集卡/手机 |
 | 真机 USB 权限流程 | ⏳ 未验证 | 个别国产 ROM 可能拦截 |
 | PTP 协议（模拟相机） | ✅ 通过 | `FakeSonyCamera` 按真实 USB 分包/ZLP/溢出语义；变异测试确认能抓到握手顺序错误 |
+| 真机 PTP 相机控制 | ⏳ 未验证 | 设值路径按 libgphoto2 对 v3 机身的做法；模拟相机覆盖绝对值/步进回退/录像键/触摸对焦 |
 | 真机 PTP 取景 | ⏳ 未验证 | 握手顺序按索尼文档 phase1→2→GetExtDeviceInfo→3；需 A7M4 实测 |
 | 实际延迟 | ⏳ 未实测 | 预期 60~110ms，优化后 40~60ms |
 | APK 签名一致性 | ✅ 已修复 | v0.8.2 起 CI 缓存固定 debug keystore；旧版需卸载一次 |
@@ -58,18 +64,20 @@
 
 ## 5. 下一步（按优先级）
 
-1. **真机验证 PTP 取景（v0.10）**：A7M4 设电脑遥控 → 输入源选索尼 Type-C PTP；
+1. **真机验证 PTP 取景与控制（v0.10~v0.12）**：控制失败时看 logcat 里 `PtpCameraSource` 的
+   「设置 0x…：响应 0x…」「步进 … 被拒绝」日志；
+   A7M4 设电脑遥控 → 输入源选索尼 Type-C PTP；
    失败时跑诊断并收集 `logcat -s PtpProbe PtpCameraSource`，按卡住的步骤调整握手。
-2. **M4.3**：按真机日志调参（状态栏的 USB/解码耗时）；对焦框叠加（v3.00）；用 0xC203 事件驱动取景就绪。
-3. **M4.4 控制（可选）**：录制开关、ISO/快门显示。
+2. **M4.3**：按真机日志调参（状态栏的 USB/解码耗时）；对焦框叠加（v3.00）；用 0xC203 事件驱动属性刷新（替代 500ms 轮询）。
+3. 伪色色带自定义、波形可选区域、放大检焦/翻转/屏幕锁（「画面辅助」一组，未做）。
 4. 真机验收：按 `docs/BUILD-CHECKLIST.md` 第 9 节逐项勾。
-5. 可选：M2 录制/推流、M3 波形/伪色。
+5. 可选：M2 录制/推流（监视画面录到手机）。
 
 > PTP 协议细节（含全部 opcode/属性/句柄）已整理在 `docs/PTP-FEASIBILITY.md`。
 
 ## 6. 当前版本与发布
 
-- `versionCode 17` / `versionName 0.11.0`
+- `versionCode 18` / `versionName 0.12.0`
 - APK（公开直链，免登录）：
   `https://github.com/divercode/phone-monitor/releases/download/apk-latest/app-debug.apk`
 - 发布流程见 `docs/DEVELOPMENT.md` 第 4 节

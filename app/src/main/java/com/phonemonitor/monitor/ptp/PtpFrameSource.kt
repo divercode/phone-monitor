@@ -35,8 +35,11 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * 断线、超时、相机未就绪都会自动重连；任何退出路径都会 CloseSession，避免相机卡死；
  * 传输中途出错后下一次连接先复位 USB 管道。
+ *
+ * 相机控制（[CameraControl]）：命令排队，由取帧线程在两帧之间执行（同一条 USB 管道
+ * 不能并发事务）；每 [PROPS_REFRESH_MS] 读一次全部属性，推给界面显示 ISO/快门/光圈等。
  */
-class PtpFrameSource(context: Context) : FrameSource {
+class PtpFrameSource(context: Context) : FrameSource, CameraControl {
 
     private val appContext = context.applicationContext
     private val usbManager = appContext.getSystemService(Context.USB_SERVICE) as UsbManager
@@ -53,6 +56,21 @@ class PtpFrameSource(context: Context) : FrameSource {
      */
     private val generation = AtomicInteger()
     private var worker: Thread? = null
+
+    private val commands = LinkedBlockingQueue<CameraCommand>()
+
+    @Volatile
+    override var cameraStateListener: ((CameraState) -> Unit)? = null
+
+    override fun send(command: CameraCommand) {
+        // 积压太多说明相机没响应，丢掉旧的，只保留最近的操作
+        while (commands.size >= MAX_PENDING_COMMANDS) commands.poll()
+        commands.offer(command)
+    }
+
+    private fun publish(gen: Int, state: CameraState) {
+        if (alive(gen)) cameraStateListener?.invoke(state)
+    }
 
     override fun start(callback: FrameSource.Callback) {
         this.callback = callback
@@ -153,8 +171,16 @@ class PtpFrameSource(context: Context) : FrameSource {
                 )
             }
             session.startEventPump(::log)
+            commands.clear() // 上一次连接时排队、没来得及执行的命令作废
+            val controller = SonyCameraController(session, ::log)
+            if (runCatching { controller.refresh() }.getOrDefault(false)) {
+                log("读到 ${controller.props.size} 个相机属性")
+                publish(gen, controller.state)
+            } else {
+                log("读取相机属性失败（不影响取景，控制功能不可用）")
+            }
             status(gen, FrameSource.Status.WAITING, "已连接，等待实时取景…")
-            streamFrames(gen, session)
+            streamFrames(gen, session, controller)
             return true
         } catch (t: Throwable) {
             Log.e(TAG, "session failed", t)
@@ -163,12 +189,13 @@ class PtpFrameSource(context: Context) : FrameSource {
         } finally {
             session.close()
             log("会话已关闭")
+            publish(gen, CameraState.DISCONNECTED)
         }
     }
 
     private class Frame(val buffer: ByteArray, val offset: Int, val length: Int)
 
-    private fun streamFrames(gen: Int, session: SonyPtpSession) {
+    private fun streamFrames(gen: Int, session: SonyPtpSession, controller: SonyCameraController) {
         // 3 块轮转缓冲：1 块在 USB 收、1 块排队、1 块在解码
         val free = LinkedBlockingQueue<ByteArray>()
         repeat(BUFFER_COUNT) { free.add(ByteArray(INITIAL_BUFFER_BYTES)) }
@@ -181,8 +208,10 @@ class PtpFrameSource(context: Context) : FrameSource {
         ).apply { start() }
 
         var failures = 0
+        var lastRefresh = SystemClock.elapsedRealtime()
         try {
             while (alive(gen)) {
+                lastRefresh = serviceControls(gen, controller, lastRefresh)
                 var taken: ByteArray? = null
                 val t0 = SystemClock.elapsedRealtimeNanos()
                 val resp = session.getLiveViewObject { size ->
@@ -233,6 +262,24 @@ class PtpFrameSource(context: Context) : FrameSource {
             stopDecoder.set(true)
             decoder.join(2000)
         }
+    }
+
+    /**
+     * 两帧之间执行排队的控制命令，并定时刷新相机属性。返回新的「上次刷新时间」。
+     * USB 传输异常照常抛出（会话重连）；属性解析失败只影响显示。
+     */
+    private fun serviceControls(gen: Int, controller: SonyCameraController, lastRefresh: Long): Long {
+        var executed = false
+        while (alive(gen)) {
+            val command = commands.poll() ?: break
+            controller.execute(command)
+            executed = true
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (!executed && now - lastRefresh < PROPS_REFRESH_MS) return lastRefresh
+        if (!executed) controller.refresh() // execute 里已经刷新过
+        publish(gen, controller.state)
+        return now
     }
 
     // ---------------------------------------------------------------- 解码线程
@@ -406,6 +453,8 @@ class PtpFrameSource(context: Context) : FrameSource {
         private const val BUFFER_COUNT = 3
         private const val INITIAL_BUFFER_BYTES = 512 * 1024
         private const val FREE_WAIT_MS = 300L
+        private const val PROPS_REFRESH_MS = 500L
+        private const val MAX_PENDING_COMMANDS = 8
 
         const val SONY_VENDOR_ID = SonyPtpSession.SONY_VENDOR_ID
 
