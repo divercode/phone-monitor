@@ -36,7 +36,7 @@ class ScopeAnalyzerTest {
         val h = 8
         val data = ScopeAnalyzer.analyze(frame(w, h) { x, _ -> if (x < 8) 0x000000 else 0xFFFFFF }, w, h, all)
         assertEquals(w * h / 2, data.lumaHist!![0])
-        assertEquals(w * h / 2, data.lumaHist[255])
+        assertEquals(w * h / 2, data.lumaHist!![255])
         assertEquals(w * h / 2, data.redHist!![255])
         assertEquals(w * h, data.greenHist!!.sum())
     }
