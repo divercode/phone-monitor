@@ -167,6 +167,30 @@ class SonyPtpSession internal constructor(
             dataBuffer = dataBuffer,
         )
 
+    /** SDIO_GetAllExtDevicePropInfo：读全部属性（ISO/快门/光圈/录制状态等） */
+    fun getAllProps(): Map<Int, SonyProp>? {
+        val resp = transport.transaction(SDIO_GET_ALL_EXT_DEVICE_PROP_INFO)
+        val data = resp.data ?: return null
+        if (resp.code != RESPONSE_OK) return null
+        return SonyProps.parseAll(data, resp.dataLength)
+    }
+
+    /** SDIO_SetExtDevicePropValue（0x9205）：按属性的数据类型写入绝对值，返回响应码 */
+    fun setPropValue(code: Int, value: Long, dataType: Int): Int =
+        transport.transaction(
+            SDIO_SET_EXT_DEVICE_PROP_VALUE,
+            intArrayOf(code),
+            dataOut = SonyProps.pack(value, dataType),
+        ).code
+
+    /** SDIO_ControlDevice（0x9207）：按键/步进/对焦点等控制项，返回响应码 */
+    fun controlDevice(code: Int, value: Long, dataType: Int): Int =
+        transport.transaction(
+            SDIO_CONTROL_DEVICE,
+            intArrayOf(code),
+            dataOut = SonyProps.pack(value, dataType),
+        ).code
+
     /** 关会话 + 释放接口 + 关连接。任何路径（含异常/拔线）都要走到这里 */
     fun close() {
         stopEventPump()
@@ -206,6 +230,9 @@ class SonyPtpSession internal constructor(
 
         private const val SDIO_CONNECT = 0x9201
         private const val SDIO_GET_EXT_DEVICE_INFO = 0x9202
+        private const val SDIO_SET_EXT_DEVICE_PROP_VALUE = 0x9205
+        private const val SDIO_CONTROL_DEVICE = 0x9207
+        private const val SDIO_GET_ALL_EXT_DEVICE_PROP_INFO = 0x9209
         private const val PROP_LIVE_VIEW_STATUS = 0xD221
 
         private const val PROTOCOL_V3 = 0x012C

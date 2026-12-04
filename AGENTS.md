@@ -18,13 +18,16 @@
   提供，其版权归 Sony，见 `app/src/main/assets/luts/SOURCE.txt`。
 - 不要引入新的 UI 框架/重型依赖；保持"Kotlin + 代码构建 UI + GLES2"的现有结构。
 
-## 当前状态速记（v0.11.0）
+## 当前状态速记（v0.12.0）
 
 - M1 完成：UVC 预览、LUT（内置 8 个索尼 Look LUT + 用户增删）、峰值/斑马/网格/直方图、
   低延迟、帧率、图标与 HUD、**系统相机测试源（可选）**。
 - M4：`ptp/PtpFrameSource.kt` 实现索尼 Type-C PTP 实时取景（设置 → 输入源 → 索尼 Type-C PTP），
   JPEG 画到渲染器 SurfaceTexture，复用全部 LUT/叠加；`ptp/PtpProbe.kt` 为诊断。**未真机验证**。
-- 未验证：真机采集、真机 USB 权限流程、真机 PTP 取景、实际延迟。
+- v0.12：`scope/`（伪色查找表、示波器统计、后台处理）+ `ui/` 三个示波器视图；
+  `ptp/SonyProps.kt`（0x9209 属性解析/格式化）+ `ptp/SonyCameraController.kt`（设值/步进/录像/触摸对焦），
+  由 `PtpFrameSource` 在两帧之间执行，界面左侧相机面板。**相机控制未真机验证**。
+- 未验证：真机采集、真机 USB 权限流程、真机 PTP 取景与控制、实际延迟。
 
 ## 常用命令
 

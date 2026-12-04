@@ -4,7 +4,7 @@ package com.phonemonitor.monitor.gl
  * GLSL 着色器源码。
  *
  * 管线：OES 纹理采样（采集卡画面）→ 3D LUT（2D 图集三线性插值）
- *      → 斑马纹 / 峰值对焦 / 构图网格 → 输出
+ *      → 伪色（256×1 查找表）→ 斑马纹 / 峰值对焦 / 构图网格 → 输出
  *
  * 无采集卡时由 uTestPattern = 1 走内置测试图案，方便先验证 LUT 管线。
  */
@@ -51,9 +51,14 @@ object Shaders {
         uniform float uQuarterTurns;
         uniform float uMirror;
 
+        uniform sampler2D uFalseColor;
+        uniform float uFalseColorOn;
+        uniform float uFalseColorSource;
+
         // ---------- 工具函数 ----------
+        // Rec.709 亮度（与示波器 ScopeAnalyzer 一致）
         float luma(vec3 c) {
-            return dot(c, vec3(0.299, 0.587, 0.114));
+            return dot(c, vec3(0.2126, 0.7152, 0.0722));
         }
 
         vec3 testPattern(vec2 uv) {
@@ -157,6 +162,15 @@ object Shaders {
             vec3 c = scene(uv);
             vec3 graded = (uLutEnabled > 0.5) ? applyLut(c) : c;
             float l = luma(graded);
+
+            // 伪色：IRE 刻度看显示画面亮度；S-Log3 档位刻度看 LUT 前的原始信号。
+            // 查找表 alpha = 0 的位置显示灰度，方便看出哪些区域落在色带里。
+            if (uFalseColorOn > 0.5) {
+                float v = (uFalseColorSource > 0.5) ? luma(c) : l;
+                float u = clamp(v, 0.0, 1.0) * (255.0 / 256.0) + 0.5 / 256.0;
+                vec4 fc = texture2D(uFalseColor, vec2(u, 0.5));
+                graded = mix(vec3(l), fc.rgb, fc.a);
+            }
 
             // 斑马纹：显示亮度超过阈值的区域
             if (uZebra > 0.5 && l > uZebraThreshold) {

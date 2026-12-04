@@ -18,7 +18,33 @@ class FakeSonyCamera(
     private val liveViewPadding: Int = 200,
     /** JPEG 大小（跨多个 16KB 块，验证大数据阶段） */
     private val jpegSize: Int = 150_000,
+    /** 是否接受 SDIO_SetExtDevicePropValue 直接写绝对值（false = 只认步进，模拟老机身） */
+    var absoluteSetSupported: Boolean = true,
+    /** 0x9209 是否带第二个「可设置值」列表（2024 年后的新机身格式） */
+    private val secondEnumList: Boolean = false,
 ) : BulkPipe {
+
+    /** 模拟的相机属性：属性码 → (数据类型, 当前值, 可选值) */
+    class Prop(val dataType: Int, var current: Long, val values: LongArray)
+
+    val props = linkedMapOf(
+        0xD21E to Prop(0x0006, 800, longArrayOf(0xFFFFFF, 100, 200, 400, 800, 1600, 3200)),
+        0xD20D to Prop(
+            0x0006,
+            (1L shl 16) or 50,
+            longArrayOf((1L shl 16) or 25, (1L shl 16) or 50, (1L shl 16) or 100, (1L shl 16) or 200),
+        ),
+        0x5007 to Prop(0x0004, 280, longArrayOf(180, 200, 280, 400, 560)),
+        0x5010 to Prop(0x0003, 0, longArrayOf(-1000, -700, -300, 0, 300, 700, 1000)),
+        0xD21D to Prop(0x0002, 0, longArrayOf(0, 1)),
+    )
+
+    /** 收到的 ControlDevice 记录：(属性码, 数据) */
+    val controls = mutableListOf<Pair<Int, ByteArray>>()
+    var halfPresses = 0
+    var afPosition: Long? = null
+
+    private var pendingDataCommand: Triple<Int, Int, IntArray>? = null
 
     val commands = mutableListOf<Int>()
     var closeCount = 0
@@ -48,11 +74,23 @@ class FakeSonyCamera(
         val type = bb.short.toInt()
         val code = bb.short.toInt() and 0xFFFF
         val tid = bb.int
-        check(len == length) { "测试假设：命令容器一次写完" }
-        check(type == 1) { "只模拟命令容器" }
+        check(len == length) { "测试假设：容器一次写完" }
+        if (type == 2) {
+            val pending = checkNotNull(pendingDataCommand) { "数据容器前没有对应的命令" }
+            pendingDataCommand = null
+            check(pending.first == code && pending.second == tid) { "数据容器与命令不匹配" }
+            val payload = ByteArray(len - 12).also { bb.get(it) }
+            handleData(code, tid, pending.third, payload)
+            return length
+        }
+        check(type == 1) { "只模拟命令/数据容器" }
         val params = IntArray((len - 12) / 4) { bb.int }
         commands += code
-        handle(code, tid, params)
+        if (code == 0x9205 || code == 0x9207) {
+            pendingDataCommand = Triple(code, tid, params) // 等主机发数据阶段
+        } else {
+            handle(code, tid, params)
+        }
         return length
     }
 
@@ -133,8 +171,80 @@ class FakeSonyCamera(
                     respond(OK, tid)
                 }
             }
+            0x9209 -> {
+                sendData(code, tid, allPropsPayload())
+                respond(OK, tid)
+            }
             else -> respond(0x2005, tid)
         }
+    }
+
+    private fun readValue(payload: ByteArray): Long {
+        var v = 0L
+        for (i in payload.indices) v = v or ((payload[i].toLong() and 0xFF) shl (8 * i))
+        return v
+    }
+
+    private fun handleData(code: Int, tid: Int, params: IntArray, payload: ByteArray) {
+        if (!sessionOpen) return respond(0x2003, tid)
+        val prop = params[0]
+        when (code) {
+            0x9205 -> {
+                val p = props[prop]
+                if (!absoluteSetSupported || p == null) return respond(0x2005, tid)
+                val raw = readValue(payload)
+                val size = payload.size
+                val value = if (p.dataType == 0x0003 && size == 2) raw.toShort().toLong() else raw
+                if (value !in p.values) return respond(0x2006, tid)
+                p.current = value
+                respond(OK, tid)
+            }
+            0x9207 -> {
+                controls += prop to payload
+                val raw = readValue(payload)
+                when (prop) {
+                    0xD2C8 -> if (raw == 2L) props.getValue(0xD21D).current = 1 - props.getValue(0xD21D).current
+                    0xD2C1 -> if (raw == 2L) halfPresses++
+                    0xD2DC -> afPosition = raw
+                    else -> {
+                        val p = props[prop] ?: return respond(0x2005, tid)
+                        val idx = p.values.indexOf(p.current)
+                        val next = if (raw == 0x01L) idx + 1 else idx - 1
+                        p.current = p.values[next.coerceIn(0, p.values.size - 1)]
+                    }
+                }
+                respond(OK, tid)
+            }
+        }
+    }
+
+    /** 按 libgphoto2 ptp_unpack_Sony_DPD 的格式拼出 0x9209 数据 */
+    private fun allPropsPayload(): ByteArray {
+        val bb = ByteBuffer.allocate(8192).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putInt(props.size)
+        bb.putInt(0)
+        fun put(dataType: Int, v: Long) = when (dataType) {
+            0x0001, 0x0002 -> bb.put(v.toByte())
+            0x0003, 0x0004 -> bb.putShort(v.toShort())
+            else -> bb.putInt(v.toInt())
+        }
+        for ((code, p) in props) {
+            bb.putShort(code.toShort())
+            bb.putShort(p.dataType.toShort())
+            bb.put(1.toByte()) // GetSet = 可读写
+            bb.put(1.toByte()) // IsEnabled
+            put(p.dataType, p.values.first()) // 默认值
+            put(p.dataType, p.current)
+            bb.put(2.toByte()) // 枚举
+            if (secondEnumList) {
+                // 第一个列表故意放一个不同的值，验证解析器用的是第二个列表
+                bb.putShort(1)
+                put(p.dataType, p.values.last())
+            }
+            bb.putShort(p.values.size.toShort())
+            for (v in p.values) put(p.dataType, v)
+        }
+        return bb.array().copyOf(bb.position())
     }
 
     private fun liveViewObject(): ByteArray {
