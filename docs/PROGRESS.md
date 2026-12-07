@@ -1,6 +1,6 @@
 # 开发进度快照（交接给另一台开发机 / DSH）
 
-> 更新时间：2026-12-04 · 版本 **v0.12.0**（versionCode 18）
+> 更新时间：2026-12-07 · 版本 **v0.12.1**（versionCode 19）
 > 仓库：<https://github.com/divercode/phone-monitor>（public，默认分支 `main`）
 > 最近 CI：构建 + 单测通过，APK 自动发布到 Release `apk-latest`
 
@@ -27,7 +27,9 @@
 | **索尼 PTP 相机控制** | 🧪 v0.12 | `ptp/SonyCameraController`：0x9209 读全部属性（每 500ms），0x9205 写绝对值、被拒时 0x9207 步进；录像键 0xD2C8；触摸对焦 0xD2DC（640×480 坐标）+ 半按 0xD2C1；左侧面板显示 REC/ISO/快门/光圈/曝光补偿/白平衡/电量。**未真机验证** |
 | 变形宽银幕 | ✅ | ×1.33 / ×2.0 |
 | 测试图案 | ✅ | 无采集卡时彩条，用于管线自检 |
-| 系统相机测试源 | ✅ | 可选开关：Camera2 预览 → 同一套 GL 渲染；含传感器旋转 + 左右镜像修正 |
+| 系统相机测试源 | ✅ 真机 | Camera2 预览 → 同一套 GL 渲染。v0.12.1 真机（vivo，1920×1440 @45fps）验证：画面方向/宽高比正确、无镜像；SurfaceTexture 矩阵已含传感器旋转，渲染层只按屏幕旋转反转（sensorLandscape 翻转时跟随） |
+
+> v0.12.1 真机修复：① 采样 SurfaceTexture 前把图像坐标 y 翻转（之前所有输入源都上下颠倒，系统相机靠“镜像+旋转”凑出来）；② 伪色整屏一个颜色——上传/建纹理固定用单元 3，不再把 2D 纹理混绑到 OES 单元 0 / 伪色单元 2；③ 横屏高度 ~360dp 放不下三个示波器竖排时自动改横排（之前矢量顶到顶栏、直方图被挤出屏幕）；④ 系统相机 attach 路径补权限检查。真机已验证：预览、峰值、斑马、网格、直方图、伪色、波形、矢量、三个示波器同时打开的横排布局、低延迟开关。
 | Type-C PTP 协议诊断 | ✅ | 设置里可跑：发现设备→权限→OpenSession→GetDeviceInfo→SDIO 握手→读 0xD221→试取一帧，逐步显示响应码 |
 | **索尼 Type-C PTP 实时取景** | 🧪 v0.11 | `ptp/PtpFrameSource`：取帧/解码双线程，GetObject(0xFFFFC002) → JPEG（复用 Bitmap）→ 画到 SurfaceTexture，渲染层零改动；自动重连 + 严格 CloseSession + 中断后 USB 复位；事件端点排空；状态栏显示 USB/解码耗时；插相机自动拉起并切 PTP。**未真机验证** |
 | HUD / 设置界面 | ✅ | 状态灯 + 帧率 + 图标按钮 + 快捷开关条；v0.4 重做 |
@@ -77,7 +79,7 @@
 
 ## 6. 当前版本与发布
 
-- `versionCode 18` / `versionName 0.12.0`
+- `versionCode 19` / `versionName 0.12.1`
 - APK（公开直链，免登录）：
   `https://github.com/divercode/phone-monitor/releases/download/apk-latest/app-debug.apk`
 - 发布流程见 `docs/DEVELOPMENT.md` 第 4 节

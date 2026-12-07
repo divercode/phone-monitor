@@ -234,6 +234,13 @@ class MonitorRenderer(
     @Volatile
     var mirror: Boolean = false
 
+    /**
+     * 变换矩阵里已经包含的旋转（系统相机 = 传感器方向）。只影响宽高比：
+     * 画面经矩阵后已转过这么多个 90°，与 [quarterTurns] 合计为奇数时宽高互换。
+     */
+    @Volatile
+    var contentQuarterTurns: Int = 0
+
     private fun hasRealSource(): Boolean = sourceConnected
 
     /** 画面在屏幕上的矩形 [x, y, w, h]（GL 坐标，原点在左下），用于把触摸点换算成画面坐标 */
@@ -326,7 +333,7 @@ class MonitorRenderer(
 
     /** 按视频宽高比做 letterbox，返回视口矩形 [x, y, w, h] */
     private fun computeViewport(targetW: Int, targetH: Int): IntArray {
-        val videoAspect = if (quarterTurns % 2 == 1) {
+        val videoAspect = if ((quarterTurns + contentQuarterTurns) % 2 == 1) {
             previewHeight.toFloat() / previewWidth.toFloat()
         } else {
             previewWidth.toFloat() / previewHeight.toFloat()
@@ -381,6 +388,9 @@ class MonitorRenderer(
     }
 
     private fun ensureHistTarget() {
+        // 上传/建纹理固定用一个着色器不采样的单元，避免把 2D 纹理绑到 OES 所在的单元 0
+        // 或伪色单元 2 上（部分 GPU 驱动下同单元混绑会采样出错）
+        GLES20.glActiveTexture(UPLOAD_TEXTURE_UNIT)
         if (histFbo != 0 && histTex != 0) return
         val ids = IntArray(1)
         GLES20.glGenTextures(1, ids, 0)
@@ -409,6 +419,9 @@ class MonitorRenderer(
     // ---------------------------------------------------------------- false color
 
     private fun uploadFalseColorIfNeeded() {
+        // 上传/建纹理固定用一个着色器不采样的单元，避免把 2D 纹理绑到 OES 所在的单元 0
+        // 或伪色单元 2 上（部分 GPU 驱动下同单元混绑会采样出错）
+        GLES20.glActiveTexture(UPLOAD_TEXTURE_UNIT)
         val scale = settings.falseColorScale
         if (scale == uploadedFalseColorScale && falseColorTextureId != 0) return
         if (falseColorTextureId == 0) falseColorTextureId = create2dTexture()
@@ -435,6 +448,9 @@ class MonitorRenderer(
     // ---------------------------------------------------------------- LUT
 
     private fun uploadLutIfNeeded() {
+        // 上传/建纹理固定用一个着色器不采样的单元，避免把 2D 纹理绑到 OES 所在的单元 0
+        // 或伪色单元 2 上（部分 GPU 驱动下同单元混绑会采样出错）
+        GLES20.glActiveTexture(UPLOAD_TEXTURE_UNIT)
         val lut = lutProvider() ?: return
         if (lut === uploadedLut && lutTextureId != 0) return
 
@@ -540,6 +556,8 @@ class MonitorRenderer(
             }
 
     companion object {
+        /** 只用于上传/建纹理的纹理单元（着色器只采样 0/1/2） */
+        private const val UPLOAD_TEXTURE_UNIT = GLES20.GL_TEXTURE3
         /** 示波器每隔几帧统计一次（30fps 时约 10 次/秒） */
         private const val SCOPE_FRAME_INTERVAL = 3
     }

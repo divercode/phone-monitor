@@ -77,7 +77,8 @@ object Shaders {
         }
 
         vec3 sampleScene(vec2 uv) {
-            vec2 t = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
+            // uv 是图像坐标（y 向下）；SurfaceTexture 变换矩阵按 GL 约定（y 向上）取样，先翻转
+            vec2 t = (uTexMatrix * vec4(uv.x, 1.0 - uv.y, 0.0, 1.0)).xy;
             return texture2D(uSource, t).rgb;
         }
 

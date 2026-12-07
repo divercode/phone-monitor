@@ -147,6 +147,14 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        override fun onContentRotation(quarterTurns: Int) {
+            runOnUiThread {
+                if (destroyed) return@runOnUiThread
+                renderer.contentQuarterTurns = quarterTurns
+                glView.requestRender()
+            }
+        }
+
         override fun onMirror(mirror: Boolean) {
             runOnUiThread {
                 if (destroyed) return@runOnUiThread
@@ -353,6 +361,7 @@ class MainActivity : AppCompatActivity() {
         }
         runCatching { source.release() }
         renderer.quarterTurns = 0
+        renderer.contentQuarterTurns = 0
         renderer.mirror = false
         source = createSource()
         bindCameraControl()
@@ -533,6 +542,10 @@ class MainActivity : AppCompatActivity() {
                 setMargins(0, 0, dp(16), dp(96))
             },
         )
+        // 屏幕尺寸变化（分屏/折叠屏/旋转）后重新判断竖排放不放得下
+        root.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or_, ob ->
+            if (r - l != or_ - ol || b - t != ob - ot) scopeColumn.post { arrangeScopes() }
+        }
 
         // ---- 相机控制面板（左侧居中，仅索尼 PTP 连接后显示）
         cameraPanel = LinearLayout(this).apply {
@@ -696,6 +709,33 @@ class MainActivity : AppCompatActivity() {
      * 示波器与伪色图例的显隐；同时告诉后台统计线程需要算哪些数据
      * （全部关闭时渲染器不再读回像素，零开销）。
      */
+    /**
+     * 示波器默认在右下角竖排（矢量 / 波形 / 直方图）。横屏手机高度通常只有 ~360dp，
+     * 三个都开时竖排会顶到顶栏、把直方图挤出屏幕，这时改成在底栏上方横排。
+     */
+    private fun arrangeScopes() {
+        val root = scopeColumn.parent as? View ?: return
+        if (root.height == 0) return
+        val gap = dp(8)
+        val all = listOf(vectorscopeView, waveformView, histogramView)
+        val needed = all.filter { it.visibility == View.VISIBLE }
+            .sumOf { (it.layoutParams as LinearLayout.LayoutParams).height + gap }
+        val top = if (topPanel.visibility == View.VISIBLE) topPanel.bottom else 0
+        val available = root.height - dp(96) - top - gap
+        val horizontal = needed > available
+        val orientation = if (horizontal) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        if (scopeColumn.orientation == orientation) return
+        scopeColumn.orientation = orientation
+        scopeColumn.gravity = if (horizontal) Gravity.BOTTOM else Gravity.END
+        for (v in all) {
+            val lp = v.layoutParams as LinearLayout.LayoutParams
+            val last = v === histogramView
+            lp.bottomMargin = if (horizontal || last) 0 else gap
+            lp.rightMargin = if (horizontal && !last) gap else 0
+            v.layoutParams = lp
+        }
+    }
+
     private fun refreshScopeVisibility() {
         val hud = topPanel.visibility == View.VISIBLE
         histogramView.visibility = if (settings.histogram && hud) View.VISIBLE else View.GONE
@@ -705,6 +745,7 @@ class MainActivity : AppCompatActivity() {
         histogramView.rgb = settings.histogramRgb
         waveformView.mode = settings.waveformMode
         falseColorLegend.scale = settings.falseColorScale
+        scopeColumn.post { arrangeScopes() }
         scopeProcessor.options = ScopeOptions(
             histogram = settings.histogram && hud,
             waveform = settings.waveform && hud,
