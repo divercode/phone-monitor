@@ -15,7 +15,7 @@
 
 - 远端：<https://github.com/divercode/phone-monitor>（public）
 - `main` = v0.11.0（`f72ef5a`）。
-- **PR 分支 `feat/v0.12-exposure-tools-camera-control` = v0.12.2，CI 已通过，尚未合并到 main。**
+- **PR 分支 `feat/v0.12-exposure-tools-camera-control` = v0.12.3，CI 已通过，尚未合并到 main。**
   v0.12.0 新增曝光工具（伪色/波形/矢量/RGB 直方图）和 PTP 相机控制；v0.12.1 是真机调试后的修复。
 - 已在真机（vivo，Android，MTK，2800×1260）用**系统相机**验证：预览方向/宽高比、峰值、斑马、
   网格、直方图、伪色、波形、矢量、三个示波器同时打开的布局、LUT 开关、低延迟开关。
@@ -38,9 +38,15 @@
 
 ## 4. 本地开发环境（Windows）
 
-新机器需要：JDK 17、Android SDK（platform 34、build-tools 34）、Gradle 8.x、git、Python 3。
-上一台机器上它们在 `E:\android-toolchain\`（jdk\jdk17、sdk、gradle\gradle-8.11.1、gradle-home），
-体积太大没有打包，新机器请自行安装。
+需要：JDK 17、Android SDK（platform 34、build-tools 34）、Gradle 8.11.1、git、Python 3。
+
+**交接 U 盘里已经带了整套环境**：`phone-monitor-handoff\toolchain\android-toolchain.zip`（约 2.6 GB，
+包含 jdk\jdk17、sdk、gradle\gradle-8.11.1、gradle-home；gradle-home 里有完整依赖缓存，可以离线构建）。
+1. 解压到纯英文路径，例如 `E:\android-toolchain`
+2. `powershell -ExecutionPolicy Bypass -File toolchain\setup-env.ps1 -Root E:\android-toolchain`
+   （设置当前用户的 JAVA_HOME / ANDROID_HOME / GRADLE_USER_HOME，并把 PATH 加上 jdk、gradle、adb）
+3. 重开终端，`java -version`、`gradle --version`、`adb version` 验证
+git 和 Python 没有打包，新机器需要自己装。
 
 - **仓库路径含中文时本地单测全部 ClassNotFoundException**。做法是在纯 ASCII 目录维护一份副本，
   只同步源码后再构建：
