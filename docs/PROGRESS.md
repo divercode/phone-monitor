@@ -1,6 +1,6 @@
 # 开发进度快照（交接给另一台开发机 / DSH）
 
-> 更新时间：2026-12-07 · 版本 **v0.12.1**（versionCode 19）
+> 更新时间：2026-12-07 · 版本 **v0.12.2**（versionCode 20）
 > 仓库：<https://github.com/divercode/phone-monitor>（public，默认分支 `main`）
 > 最近 CI：构建 + 单测通过，APK 自动发布到 Release `apk-latest`
 
@@ -79,7 +79,8 @@
 
 ## 6. 当前版本与发布
 
-- `versionCode 19` / `versionName 0.12.1`
+- `versionCode 20` / `versionName 0.12.2`
+- 换机交接：根目录 `CLAUDE.md`（真机调试经验、本地环境坑、下一步）
 - APK（公开直链，免登录）：
   `https://github.com/divercode/phone-monitor/releases/download/apk-latest/app-debug.apk`
 - 发布流程见 `docs/DEVELOPMENT.md` 第 4 节
