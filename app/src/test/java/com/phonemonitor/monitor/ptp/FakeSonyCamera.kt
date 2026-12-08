@@ -22,7 +22,24 @@ class FakeSonyCamera(
     var absoluteSetSupported: Boolean = true,
     /** 0x9209 是否带第二个「可设置值」列表（2024 年后的新机身格式） */
     private val secondEnumList: Boolean = false,
+    /** 相机实际协议版本：0x012C = v3；0x00C8 = v2（拒绝 v3 的 GetExtDeviceInfo） */
+    val protocolVersion: Int = 0x012C,
+    /** GetExtDeviceInfo 前几次只回 OK 不带数据（相机刚进遥控状态还没准备好） */
+    private var extInfoEmptyReplies: Int = 0,
+    /** 是否认识 0xD25A PC 优先模式 */
+    private val priorityModeSupported: Boolean = true,
 ) : BulkPipe {
+
+    /** 写入过的 0xD25A 值（null = 没写过） */
+    var priorityMode: Long? = null
+
+    /** 接下来几次实时取景要返回的错误码（取完再正常出帧） */
+    val liveViewErrors = ArrayDeque<Int>()
+
+    /** 往输出队列塞一个事务 ID 对不上的数据容器，模拟上一个超时事务迟到的数据 */
+    fun queueStaleData(size: Int) {
+        outbox.addLast(container(2, 0x1009, 0x7FFF_0000, ByteArray(size) { 0x33 }))
+    }
 
     /** 模拟的相机属性：属性码 → (数据类型, 当前值, 可选值) */
     class Prop(val dataType: Int, var current: Long, val values: LongArray)
@@ -149,9 +166,17 @@ class FakeSonyCamera(
                 respond(OK, tid)
             }
             0x9202 -> {
-                if (phases == listOf(1, 2) && params[0] == 0x012C) {
+                if (phases == listOf(1, 2) && params[0] == protocolVersion) {
+                    if (extInfoEmptyReplies > 0) {
+                        extInfoEmptyReplies--
+                        respond(OK, tid) // OK 但没有数据阶段
+                        return
+                    }
                     extInfoAfterPhase2 = true
-                    sendData(code, tid, ByteArray(300) { 1 })
+                    val info = ByteArray(300) { 1 }
+                    info[0] = (protocolVersion and 0xFF).toByte()
+                    info[1] = (protocolVersion shr 8).toByte()
+                    sendData(code, tid, info)
                     respond(OK, tid)
                 } else {
                     respond(0x2006, tid)
@@ -166,6 +191,8 @@ class FakeSonyCamera(
                     respond(0x2009, tid)
                 } else if (!liveViewReady) {
                     respond(0x2019, tid)
+                } else if (liveViewErrors.isNotEmpty()) {
+                    respond(liveViewErrors.removeFirst(), tid)
                 } else {
                     sendData(code, tid, liveViewObject())
                     respond(OK, tid)
@@ -190,6 +217,12 @@ class FakeSonyCamera(
         val prop = params[0]
         when (code) {
             0x9205 -> {
+                if (prop == 0xD25A) {
+                    if (!priorityModeSupported) return respond(0x200A, tid)
+                    check(payload.size == 1) { "0xD25A 应为 INT8" }
+                    priorityMode = readValue(payload)
+                    return respond(OK, tid)
+                }
                 val p = props[prop]
                 if (!absoluteSetSupported || p == null) return respond(0x2005, tid)
                 val raw = readValue(payload)

@@ -15,7 +15,8 @@
 
 - 远端：<https://github.com/divercode/phone-monitor>（public）
 - `main` = v0.11.0（`f72ef5a`）。
-- **PR 分支 `feat/v0.12-exposure-tools-camera-control` = v0.12.3，CI 已通过，尚未合并到 main。**
+- **PR 分支 `feat/v0.12-exposure-tools-camera-control` = v0.12.4，CI 已通过，尚未合并到 main。**
+  v0.12.4 按 libgphoto2 修正了 PTP 握手/取景细节（PC 优先 0xD25A、扩展信息重试、迟到容器、SET_INTERFACE 复位），见 PROGRESS。
   v0.12.0 新增曝光工具（伪色/波形/矢量/RGB 直方图）和 PTP 相机控制；v0.12.1 是真机调试后的修复。
 - 已在真机（vivo，Android，MTK，2800×1260）用**系统相机**验证：预览方向/宽高比、峰值、斑马、
   网格、直方图、伪色、波形、矢量、三个示波器同时打开的布局、LUT 开关、低延迟开关。

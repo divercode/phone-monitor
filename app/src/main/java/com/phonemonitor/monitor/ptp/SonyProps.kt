@@ -17,7 +17,7 @@ import java.util.Locale
 class SonyProp(
     val code: Int,
     val dataType: Int,
-    /** 0 = 只读，1 = 可读写 */
+    /** v3：0 = 只读，1 = 可读写；v2：最高位 0x80 = 控制项 */
     val getSet: Int,
     /** 0 = 不可用（灰），1 = 可用，2 = 仅显示 */
     val isEnabled: Int,
@@ -28,8 +28,15 @@ class SonyProp(
     val rangeMin: Long? = null,
     val rangeMax: Long? = null,
     val rangeStep: Long? = null,
+    /** 旧版（v2）协议的属性表：GetSet 最高位表示控制项，IsEnabled 只有 0/1 */
+    val legacy: Boolean = false,
 ) {
-    val writable: Boolean get() = getSet == 1 && isEnabled == 1
+    /**
+     * 能否在界面上修改。v3：GetSet = 1 且 IsEnabled = 1（0 = 灰、2 = 仅显示）；
+     * v2（与 libgphoto2 一致）：GetSet 最高位是控制项（按键类，可写），否则看 IsEnabled = 1。
+     */
+    val writable: Boolean
+        get() = if (legacy) (getSet and 0x80) != 0 || isEnabled == 1 else getSet == 1 && isEnabled == 1
 }
 
 object SonyProps {
@@ -146,26 +153,26 @@ object SonyProps {
      * 解析 0x9209 的完整数据。遇到无法解析的条目时停止并返回已解析的部分
      * （与 libgphoto2 行为一致，不让一个新属性类型拖垮整个界面）。
      */
-    fun parseAll(data: ByteArray, length: Int = data.size): Map<Int, SonyProp> {
+    fun parseAll(data: ByteArray, length: Int = data.size, legacy: Boolean = false): Map<Int, SonyProp> {
         val out = LinkedHashMap<Int, SonyProp>()
         if (length <= 8) return out
         val reader = Reader(ByteBuffer.wrap(data, 0, length).order(ByteOrder.LITTLE_ENDIAN), length)
         reader.skip(8)
         while (reader.remaining() >= 6) {
-            val prop = runCatching { parseOne(reader) }.getOrNull() ?: break
+            val prop = runCatching { parseOne(reader, legacy) }.getOrNull() ?: break
             out[prop.code] = prop
         }
         return out
     }
 
-    private fun parseOne(r: Reader): SonyProp {
+    private fun parseOne(r: Reader, legacy: Boolean): SonyProp {
         val code = r.u16()
         val dataType = r.u16()
         val getSet = r.u8()
         val isEnabled = r.u8()
         r.value(dataType) // 出厂默认值
         if (dataType == DTC_STR && r.remaining() == 0) {
-            return SonyProp(code, dataType, getSet, isEnabled, null, LongArray(0))
+            return SonyProp(code, dataType, getSet, isEnabled, null, LongArray(0), legacy = legacy)
         }
         val current = r.value(dataType)
         var values = LongArray(0)
@@ -186,7 +193,7 @@ object SonyProps {
                 if (next != null && next < 0x200) values = readEnum(r, dataType)
             }
         }
-        return SonyProp(code, dataType, getSet, isEnabled, current, values, min, max, step)
+        return SonyProp(code, dataType, getSet, isEnabled, current, values, min, max, step, legacy)
     }
 
     private fun readEnum(r: Reader, dataType: Int): LongArray {

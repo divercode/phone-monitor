@@ -56,4 +56,19 @@ class SonyPropsTest {
         assertEquals(100L, props.getValue(0xD218).rangeMax)
         assertTrue(props.getValue(0xD218).values.isEmpty())
     }
+
+    @Test
+    fun writableRulesDifferBetweenV3AndV2() {
+        fun prop(getSet: Int, enabled: Int, legacy: Boolean) =
+            SonyProp(0xD21E, SonyProps.DTC_UINT32, getSet, enabled, 0, LongArray(0), legacy = legacy)
+        // v3：必须 GetSet=1 且 IsEnabled=1；2 = 仅显示
+        org.junit.Assert.assertTrue(prop(1, 1, false).writable)
+        org.junit.Assert.assertFalse(prop(1, 2, false).writable)
+        org.junit.Assert.assertFalse(prop(0, 1, false).writable)
+        org.junit.Assert.assertFalse(prop(0x81, 1, false).writable)
+        // v2：GetSet 最高位 = 控制项，可写；否则看 IsEnabled
+        org.junit.Assert.assertTrue(prop(0x81, 0, true).writable)
+        org.junit.Assert.assertTrue(prop(0, 1, true).writable)
+        org.junit.Assert.assertFalse(prop(1, 0, true).writable)
+    }
 }

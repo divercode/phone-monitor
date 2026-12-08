@@ -29,11 +29,14 @@ class SonyPtpSessionTest {
         s.getDeviceInfo(::log) // 1024 字节容器 + ZLP
         assertTrue(s.handshake(::log))
         assertTrue(camera.liveViewReady)
-        // 握手顺序：phase1 → phase2 → GetExtDeviceInfo → phase3
+        // 握手顺序：phase1 → phase2 → GetExtDeviceInfo → phase3 → PC 优先(0x9205/0xD25A)
         assertEquals(
-            listOf(0x1002, 0x1001, 0x9201, 0x9201, 0x9202, 0x9201),
+            listOf(0x1002, 0x1001, 0x9201, 0x9201, 0x9202, 0x9201, 0x9205),
             camera.commands,
         )
+        assertEquals(1L, camera.priorityMode)
+        assertEquals(0x012C, s.protocolVersion)
+        assertFalse(s.legacyProtocol)
 
         val status = s.liveViewStatus()
         assertEquals(SonyPtpSession.RESPONSE_OK, status.code)
@@ -171,6 +174,76 @@ class SonyPtpSessionTest {
         val e = SonyPtpSession.parseEvent(buf, 64)
         assertEquals(0xC203, e.code)
         assertArrayEquals(intArrayOf(0xD221, 5), e.params)
+    }
+
+    @Test
+    fun extDeviceInfoIsRetriedUntilDataArrives() {
+        val camera = FakeSonyCamera(extInfoEmptyReplies = 3)
+        val s = session(camera)
+        assertTrue(s.openSession(::log))
+        assertTrue(s.handshake(::log))
+        assertTrue(camera.liveViewReady)
+        assertEquals(4, camera.commands.count { it == 0x9202 })
+        assertEquals(0x012C, s.protocolVersion)
+        s.close()
+    }
+
+    @Test
+    fun legacyCameraFallsBackToV2AndMarksPropsLegacy() {
+        val camera = FakeSonyCamera(protocolVersion = 0x00C8)
+        val s = session(camera)
+        assertTrue(s.openSession(::log))
+        assertTrue(s.handshake(::log))
+        assertEquals(0x00C8, s.protocolVersion)
+        assertTrue(s.legacyProtocol)
+        val props = s.getAllProps()!!
+        assertTrue(props.values.all { it.legacy })
+        s.close()
+    }
+
+    @Test
+    fun priorityModeRejectionDoesNotFailHandshake() {
+        val camera = FakeSonyCamera(priorityModeSupported = false)
+        val s = session(camera)
+        assertTrue(s.openSession(::log))
+        assertTrue(s.handshake(::log))
+        assertNull(camera.priorityMode)
+        assertEquals(SonyPtpSession.RESPONSE_OK, s.getLiveViewObject().code)
+        s.close()
+    }
+
+    @Test
+    fun liveViewErrorCodesArePassedThrough() {
+        val camera = FakeSonyCamera()
+        val s = session(camera)
+        assertTrue(s.openSession(::log))
+        assertTrue(s.handshake(::log))
+        camera.liveViewErrors += listOf(0x2009, 0x200F)
+        assertEquals(0x2009, s.getLiveViewObject().code)
+        assertEquals(0x200F, s.getLiveViewObject().code)
+        assertEquals(SonyPtpSession.RESPONSE_OK, s.getLiveViewObject().code)
+        s.close()
+    }
+
+    @Test
+    fun staleDataContainerIsDiscardedWithoutTouchingCallerBuffer() {
+        val camera = FakeSonyCamera()
+        val s = session(camera)
+        assertTrue(s.openSession(::log))
+        assertTrue(s.handshake(::log))
+        camera.queueStaleData(500_000) // 比调用方缓冲还大，若误用缓冲会直接失败
+        val buffer = ByteArray(400_000)
+        var requests = 0
+        val frame = s.getLiveViewObject { size ->
+            requests++
+            buffer
+        }
+        assertEquals(SonyPtpSession.RESPONSE_OK, frame.code)
+        assertEquals(1, requests)
+        assertTrue(frame.data === buffer)
+        val range = SonyLiveView.locateJpeg(buffer, frame.dataLength)!!
+        assertArrayEquals(camera.jpeg, buffer.copyOfRange(range.offset, range.offset + range.length))
+        s.close()
     }
 
     @Test

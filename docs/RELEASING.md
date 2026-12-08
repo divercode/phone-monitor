@@ -27,7 +27,8 @@ python .tools\push_to_github.py --repo git@github.com:divercode/phone-monitor.gi
 
 | versionName | versionCode | 内容 |
 |---|---|---|
-| 0.12.3 | 21 | CLAUDE.md：开发环境（JDK/SDK/Gradle + 离线依赖缓存）已随交接 U 盘打包，补充解压与 `setup-env.ps1` 配置步骤；无代码改动（当前） |
+| 0.12.4 | 22 | PTP 协议对照 libgphoto2 / Linux 内核修正：握手后写 PC 优先模式 0xD25A=1；SDIO_GetExtDeviceInfo 重试到拿到数据（最多 20 次）并解析协议版本；v2 旧机身属性可写判断按 GetSet 最高位；取景 0x2009 等 50ms、0x200F 等 20ms，断流判定改按时间（6s）；传输层丢弃事务 ID 不符的迟到数据容器；中断复位改用 SET_INTERFACE（原 CLEAR_FEATURE 控制包不复位主机侧数据切换位）（当前） |
+| 0.12.3 | 21 | CLAUDE.md：开发环境（JDK/SDK/Gradle + 离线依赖缓存）已随交接 U 盘打包，补充解压与 `setup-env.ps1` 配置步骤；无代码改动 |
 | 0.12.2 | 20 | 新增 `CLAUDE.md` 换机交接文档（渲染约定、Windows 本地构建、vivo 真机调试、LUT 资源、下一步），无代码改动 |
 | 0.12.1 | 19 | 真机（系统相机）调试修复：所有输入源画面上下颠倒（采样前 y 翻转）、系统相机旋转/镜像/宽高比改按屏幕旋转、伪色整屏单色（上传纹理改用独立单元 3）、横屏放不下时示波器自动横排、系统相机权限检查 |
 | 0.12.0 | 18 | 曝光工具：伪色（IRE / S-Log3 档位两种刻度 + 图例）、波形示波器（亮度 / RGB 分量 / RGB 叠加）、矢量示波器（75% 色靶 + 肤色线）、RGB 直方图，示波器可测 LUT 前/后、后台线程统计；索尼 PTP 相机控制：录像开关、ISO/快门/光圈/曝光补偿/白平衡读取与调节（绝对值写入，失败自动退回步进）、电量与录制状态显示、单击画面触摸对焦；单测 26→49 例 |

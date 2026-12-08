@@ -208,6 +208,7 @@ class PtpFrameSource(context: Context) : FrameSource, CameraControl {
         ).apply { start() }
 
         var failures = 0
+        var failingSince = 0L
         var lastRefresh = SystemClock.elapsedRealtime()
         try {
             while (alive(gen)) {
@@ -232,6 +233,7 @@ class PtpFrameSource(context: Context) : FrameSource, CameraControl {
                 if (data == null || range == null) {
                     taken?.let { free.offer(it) }
                     failures++
+                    if (failures == 1) failingSince = SystemClock.elapsedRealtime()
                     if (failures == 1 || failures % 20 == 0) {
                         log(
                             "取景帧无效 响应=0x${SonyPtpSession.hex(resp.code)}" +
@@ -239,11 +241,14 @@ class PtpFrameSource(context: Context) : FrameSource, CameraControl {
                                 " 数据 ${resp.dataLength} 字节",
                         )
                     }
-                    if (failures >= MAX_CONSECUTIVE_FAILURES) {
+                    // 连续失败的判定按时间算：0x200F 只等 20ms，按次数会过早判定为断流
+                    if (failures >= MAX_CONSECUTIVE_FAILURES &&
+                        SystemClock.elapsedRealtime() - failingSince >= MAX_FAILING_MS
+                    ) {
                         status(gen, FrameSource.Status.ERROR, "相机不出实时取景，正在重连…")
                         return
                     }
-                    pause(gen, 100)
+                    pause(gen, retryDelayMs(resp.code))
                     continue
                 }
                 failures = 0
@@ -450,6 +455,17 @@ class PtpFrameSource(context: Context) : FrameSource, CameraControl {
         private const val TAG = "PtpCameraSource"
         private const val RECONNECT_DELAY_MS = 1500L
         private const val MAX_CONSECUTIVE_FAILURES = 60
+        private const val MAX_FAILING_MS = 6000L
+
+        /**
+         * 取帧失败后的等待（与 libgphoto2 一致）：0x2009 对象句柄无效 = 这一帧还没生成，等 50ms；
+         * 0x200F 拒绝访问 = 取得太快，等 20ms；其他错误等 100ms。
+         */
+        internal fun retryDelayMs(code: Int): Long = when (code) {
+            0x2009 -> 50L
+            0x200F -> 20L
+            else -> 100L
+        }
         private const val BUFFER_COUNT = 3
         private const val INITIAL_BUFFER_BYTES = 512 * 1024
         private const val FREE_WAIT_MS = 300L
