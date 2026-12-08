@@ -19,6 +19,12 @@ interface FrameSource {
         /** 预览画面相对屏幕的旋转（0/1/2/3 个 90°，系统相机需要，UVC 恒为 0） */
         fun onOrientation(quarterTurns: Int) {}
 
+        /**
+         * 画面经 SurfaceTexture 变换矩阵后已经转过的 90° 数（系统相机 = 传感器方向，
+         * 矩阵已经把画面转正到手机自然方向）。只用于计算宽高比，UVC/PTP 恒为 0。
+         */
+        fun onContentRotation(quarterTurns: Int) {}
+
         /** 是否需要左右镜像（系统相机预览可能有镜像，UVC 为 false） */
         fun onMirror(mirror: Boolean) {}
     }

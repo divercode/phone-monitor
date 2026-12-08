@@ -16,10 +16,13 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.text.TextUtils
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -36,16 +39,27 @@ import com.phonemonitor.monitor.camera.SystemCameraSource
 import com.phonemonitor.monitor.gl.MonitorRenderer
 import com.phonemonitor.monitor.lut.Lut3D
 import com.phonemonitor.monitor.lut.LutStore
+import com.phonemonitor.monitor.ptp.CameraCommand
+import com.phonemonitor.monitor.ptp.CameraControl
+import com.phonemonitor.monitor.ptp.CameraState
 import com.phonemonitor.monitor.ptp.PtpFrameSource
 import com.phonemonitor.monitor.ptp.PtpProbe
+import com.phonemonitor.monitor.ptp.SonyProps
+import com.phonemonitor.monitor.scope.FalseColor
+import com.phonemonitor.monitor.scope.ScopeData
+import com.phonemonitor.monitor.scope.ScopeOptions
+import com.phonemonitor.monitor.scope.ScopeProcessor
 import com.phonemonitor.monitor.settings.MonitorSettings
+import com.phonemonitor.monitor.ui.FalseColorLegendView
 import com.phonemonitor.monitor.ui.HistogramView
+import com.phonemonitor.monitor.ui.VectorscopeView
+import com.phonemonitor.monitor.ui.WaveformView
 import com.phonemonitor.monitor.uvc.FrameSource
 import com.phonemonitor.monitor.uvc.UvcCameraSource
 import java.util.Locale
 
 /**
- * 主界面：全屏 UVC 监看 + LUT + 峰值/斑马/网格 + 直方图。
+ * 主界面：全屏监看 + LUT + 峰值/斑马/网格/伪色 + 直方图/波形/矢量示波器。
  * UI 全部代码构建，采用「悬浮 HUD + 快捷开关条」布局。
  */
 class MainActivity : AppCompatActivity() {
@@ -64,12 +78,28 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private var fpsText: TextView? = null
     private lateinit var histogramView: HistogramView
+    private lateinit var waveformView: WaveformView
+    private lateinit var vectorscopeView: VectorscopeView
+    private lateinit var falseColorLegend: FalseColorLegendView
+    private lateinit var scopeColumn: LinearLayout
+    private lateinit var bottomScroll: HorizontalScrollView
+    private lateinit var scopeProcessor: ScopeProcessor
+
+    // 相机控制（索尼 PTP）
+    private lateinit var cameraPanel: LinearLayout
+    private lateinit var recButton: TextView
+    private val propChips = mutableMapOf<Int, TextView>()
+    private lateinit var focusMarker: View
+    private var cameraState: CameraState = CameraState.DISCONNECTED
 
     private lateinit var peakPill: TextView
     private lateinit var zebraPill: TextView
     private lateinit var gridPill: TextView
     private lateinit var histPill: TextView
     private lateinit var latencyPill: TextView
+    private lateinit var falseColorPill: TextView
+    private lateinit var waveformPill: TextView
+    private lateinit var vectorPill: TextView
 
     @Volatile
     private var currentLut: Lut3D? = null
@@ -117,6 +147,14 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        override fun onContentRotation(quarterTurns: Int) {
+            runOnUiThread {
+                if (destroyed) return@runOnUiThread
+                renderer.contentQuarterTurns = quarterTurns
+                glView.requestRender()
+            }
+        }
+
         override fun onMirror(mirror: Boolean) {
             runOnUiThread {
                 if (destroyed) return@runOnUiThread
@@ -156,14 +194,14 @@ class MainActivity : AppCompatActivity() {
         currentLut = lutStore.selectedName?.let { lutStore.load(it) }
 
         source = createSource()
+        bindCameraControl()
+        scopeProcessor = ScopeProcessor { data ->
+            runOnUiThread { if (!destroyed) onScopeData(data) }
+        }
         renderer = MonitorRenderer(
             settings = settings,
             lutProvider = { currentLut },
-            onHistogram = { hist ->
-                runOnUiThread {
-                    if (!destroyed && settings.histogram) histogramView.setHistogram(hist)
-                }
-            },
+            scopeProcessor = scopeProcessor,
             onSurfaceTextureReady = { st ->
                 latestSurfaceTexture = st
                 source.attach(st)
@@ -181,7 +219,26 @@ class MainActivity : AppCompatActivity() {
             preserveEGLContextOnPause = true
             setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
-            setOnClickListener { toggleHud() }
+        }
+        val gestures = GestureDetector(
+            this,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: MotionEvent): Boolean = true
+
+                override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                    if (!touchFocus(e.x, e.y)) toggleHud()
+                    return true
+                }
+
+                override fun onDoubleTap(e: MotionEvent): Boolean {
+                    toggleHud()
+                    return true
+                }
+            },
+        )
+        glView.setOnTouchListener { view, event ->
+            if (event.action == MotionEvent.ACTION_UP) view.performClick()
+            gestures.onTouchEvent(event)
         }
         renderer.requestRender = { glView.requestRender() }
 
@@ -241,7 +298,9 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         destroyed = true
         resumed = false
+        (source as? CameraControl)?.cameraStateListener = null
         source.release()
+        scopeProcessor.release()
         super.onDestroy()
     }
 
@@ -302,8 +361,10 @@ class MainActivity : AppCompatActivity() {
         }
         runCatching { source.release() }
         renderer.quarterTurns = 0
+        renderer.contentQuarterTurns = 0
         renderer.mirror = false
         source = createSource()
+        bindCameraControl()
         latestSurfaceTexture?.let { source.attach(it) }
         if (resumed && !destroyed) {
             source.start(sourceCallback)
@@ -405,7 +466,22 @@ class MainActivity : AppCompatActivity() {
         }
         histPill = togglePill(R.drawable.ic_histogram, R.string.toggle_hist, settings.histogram) {
             settings.histogram = it
-            refreshHistogramVisibility()
+            refreshScopeVisibility()
+            glView.requestRender()
+        }
+        falseColorPill = togglePill(R.drawable.ic_false_color, R.string.toggle_false_color, settings.falseColor) {
+            settings.falseColor = it
+            refreshScopeVisibility()
+            glView.requestRender()
+        }
+        waveformPill = togglePill(R.drawable.ic_waveform, R.string.toggle_waveform, settings.waveform) {
+            settings.waveform = it
+            refreshScopeVisibility()
+            glView.requestRender()
+        }
+        vectorPill = togglePill(R.drawable.ic_vectorscope, R.string.toggle_vectorscope, settings.vectorscope) {
+            settings.vectorscope = it
+            refreshScopeVisibility()
             glView.requestRender()
         }
         latencyPill = togglePill(R.drawable.ic_bolt, R.string.toggle_low_latency, settings.lowLatency) {
@@ -413,27 +489,137 @@ class MainActivity : AppCompatActivity() {
             glView.requestRender()
         }
 
+        // 开关多了以后窄屏放不下：外面包一层横向滚动
+        bottomScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(bottomBar)
+        }
         root.addView(
-            bottomBar,
+            bottomScroll,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
                 gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                setMargins(0, 0, 0, dp(16))
+                setMargins(dp(12), 0, dp(12), dp(16))
             },
         )
 
-        // ---- 直方图浮层
+        // ---- 示波器列（右下角，自下而上：直方图 / 波形 / 矢量）
+        scopeColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.END
+        }
+        vectorscopeView = VectorscopeView(this).apply {
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        scopeColumn.addView(
+            vectorscopeView,
+            LinearLayout.LayoutParams(dp(132), dp(132)).apply { bottomMargin = dp(8) },
+        )
+        waveformView = WaveformView(this).apply {
+            background = drawable(R.drawable.bg_hud_panel)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            mode = settings.waveformMode
+        }
+        scopeColumn.addView(
+            waveformView,
+            LinearLayout.LayoutParams(dp(260), dp(130)).apply { bottomMargin = dp(8) },
+        )
         histogramView = HistogramView(this).apply {
             background = drawable(R.drawable.bg_hud_panel)
             setPadding(dp(8), dp(6), dp(8), dp(6))
+            rgb = settings.histogramRgb
         }
+        scopeColumn.addView(histogramView, LinearLayout.LayoutParams(dp(240), dp(110)))
         root.addView(
-            histogramView,
-            FrameLayout.LayoutParams(dp(240), dp(110)).apply {
+            scopeColumn,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
                 gravity = Gravity.BOTTOM or Gravity.END
                 setMargins(0, 0, dp(16), dp(96))
+            },
+        )
+        // 屏幕尺寸变化（分屏/折叠屏/旋转）后重新判断竖排放不放得下
+        root.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or_, ob ->
+            if (r - l != or_ - ol || b - t != ob - ot) scopeColumn.post { arrangeScopes() }
+        }
+
+        // ---- 相机控制面板（左侧居中，仅索尼 PTP 连接后显示）
+        cameraPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = drawable(R.drawable.bg_hud_panel)
+            setPadding(dp(6), dp(8), dp(6), dp(8))
+            visibility = View.GONE
+        }
+        recButton = TextView(this).apply {
+            text = getString(R.string.cam_rec)
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            background = drawable(R.drawable.bg_rec)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setOnClickListener { sendCamera(CameraCommand.ToggleRecording) }
+        }
+        cameraPanel.addView(recButton, wrapLp().apply { bottomMargin = dp(6) })
+        for ((code, label) in listOf(
+            SonyProps.ISO to R.string.cam_iso,
+            SonyProps.SHUTTER_SPEED to R.string.cam_shutter,
+            SonyProps.F_NUMBER to R.string.cam_aperture,
+            SonyProps.EXPOSURE_BIAS to R.string.cam_ev,
+            SonyProps.WHITE_BALANCE to R.string.cam_wb,
+            SonyProps.BATTERY_LEVEL to R.string.cam_battery,
+        )) {
+            val chip = TextView(this).apply {
+                textSize = 11f
+                gravity = Gravity.CENTER
+                setTextColor(color(R.color.text_primary))
+                background = drawable(R.drawable.bg_pill)
+                setPadding(dp(8), dp(5), dp(8), dp(5))
+                minWidth = dp(76)
+                tag = getString(label)
+                text = getString(label) + "\n--"
+                if (code != SonyProps.BATTERY_LEVEL) {
+                    setOnClickListener { showPropPicker(code, getString(label)) }
+                }
+            }
+            propChips[code] = chip
+            cameraPanel.addView(chip, wrapLp().apply { topMargin = dp(4) })
+        }
+        root.addView(
+            cameraPanel,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                marginStart = dp(12)
+            },
+        )
+
+        // ---- 触摸对焦提示框
+        focusMarker = View(this).apply {
+            background = drawable(R.drawable.bg_focus_marker)
+            visibility = View.GONE
+        }
+        root.addView(focusMarker, FrameLayout.LayoutParams(dp(56), dp(56)))
+
+        // ---- 伪色图例（左下角）
+        falseColorLegend = FalseColorLegendView(this).apply {
+            setPadding(dp(8), dp(6), dp(10), dp(6))
+            scale = settings.falseColorScale
+        }
+        root.addView(
+            falseColorLegend,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                gravity = Gravity.BOTTOM or Gravity.START
+                setMargins(dp(16), 0, 0, dp(96))
             },
         )
 
@@ -511,20 +697,175 @@ class MainActivity : AppCompatActivity() {
         gridPill.isSelected = settings.grid
         histPill.isSelected = settings.histogram
         latencyPill.isSelected = settings.lowLatency
-        listOf(peakPill, zebraPill, gridPill, histPill, latencyPill).forEach { applyPillStyle(it) }
-        refreshHistogramVisibility()
+        falseColorPill.isSelected = settings.falseColor
+        waveformPill.isSelected = settings.waveform
+        vectorPill.isSelected = settings.vectorscope
+        listOf(peakPill, zebraPill, gridPill, histPill, latencyPill, falseColorPill, waveformPill, vectorPill)
+            .forEach { applyPillStyle(it) }
+        refreshScopeVisibility()
     }
 
-    private fun refreshHistogramVisibility() {
-        val show = settings.histogram && topPanel.visibility == View.VISIBLE
-        histogramView.visibility = if (show) View.VISIBLE else View.GONE
+    /**
+     * 示波器与伪色图例的显隐；同时告诉后台统计线程需要算哪些数据
+     * （全部关闭时渲染器不再读回像素，零开销）。
+     */
+    /**
+     * 示波器默认在右下角竖排（矢量 / 波形 / 直方图）。横屏手机高度通常只有 ~360dp，
+     * 三个都开时竖排会顶到顶栏、把直方图挤出屏幕，这时改成在底栏上方横排。
+     */
+    private fun arrangeScopes() {
+        val root = scopeColumn.parent as? View ?: return
+        if (root.height == 0) return
+        val gap = dp(8)
+        val all = listOf(vectorscopeView, waveformView, histogramView)
+        val needed = all.filter { it.visibility == View.VISIBLE }
+            .sumOf { (it.layoutParams as LinearLayout.LayoutParams).height + gap }
+        val top = if (topPanel.visibility == View.VISIBLE) topPanel.bottom else 0
+        val available = root.height - dp(96) - top - gap
+        val horizontal = needed > available
+        val orientation = if (horizontal) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        if (scopeColumn.orientation == orientation) return
+        scopeColumn.orientation = orientation
+        scopeColumn.gravity = if (horizontal) Gravity.BOTTOM else Gravity.END
+        for (v in all) {
+            val lp = v.layoutParams as LinearLayout.LayoutParams
+            val last = v === histogramView
+            lp.bottomMargin = if (horizontal || last) 0 else gap
+            lp.rightMargin = if (horizontal && !last) gap else 0
+            v.layoutParams = lp
+        }
+    }
+
+    private fun refreshScopeVisibility() {
+        val hud = topPanel.visibility == View.VISIBLE
+        histogramView.visibility = if (settings.histogram && hud) View.VISIBLE else View.GONE
+        waveformView.visibility = if (settings.waveform && hud) View.VISIBLE else View.GONE
+        vectorscopeView.visibility = if (settings.vectorscope && hud) View.VISIBLE else View.GONE
+        falseColorLegend.visibility = if (settings.falseColor && hud) View.VISIBLE else View.GONE
+        histogramView.rgb = settings.histogramRgb
+        waveformView.mode = settings.waveformMode
+        falseColorLegend.scale = settings.falseColorScale
+        scopeColumn.post { arrangeScopes() }
+        scopeProcessor.options = ScopeOptions(
+            histogram = settings.histogram && hud,
+            waveform = settings.waveform && hud,
+            vectorscope = settings.vectorscope && hud,
+        )
+    }
+
+    private fun onScopeData(data: ScopeData) {
+        if (data.lumaHist != null && histogramView.visibility == View.VISIBLE) histogramView.setData(data)
+        if (data.waveLuma != null && waveformView.visibility == View.VISIBLE) waveformView.setData(data)
+        if (data.vector != null && vectorscopeView.visibility == View.VISIBLE) vectorscopeView.setData(data)
     }
 
     private fun toggleHud() {
         val show = topPanel.visibility == View.GONE
         topPanel.visibility = if (show) View.VISIBLE else View.GONE
-        bottomBar.visibility = if (show) View.VISIBLE else View.GONE
-        refreshHistogramVisibility()
+        bottomScroll.visibility = if (show) View.VISIBLE else View.GONE
+        refreshScopeVisibility()
+        refreshCameraPanel()
+    }
+
+    // ------------------------------------------------------------- 相机控制（索尼 PTP）
+
+    /** 输入源支持相机控制时挂上状态回调；切换输入源时先清空面板 */
+    private fun bindCameraControl() {
+        onCameraState(CameraState.DISCONNECTED)
+        (source as? CameraControl)?.cameraStateListener = { state ->
+            runOnUiThread { if (!destroyed) onCameraState(state) }
+        }
+    }
+
+    private fun sendCamera(command: CameraCommand) {
+        val control = source as? CameraControl
+        if (control == null || !cameraState.connected) {
+            toast(getString(R.string.cam_not_connected))
+            return
+        }
+        control.send(command)
+    }
+
+    private fun onCameraState(state: CameraState) {
+        cameraState = state
+        if (!::cameraPanel.isInitialized) return
+        recButton.isSelected = state.recording
+        recButton.text = getString(if (state.recording) R.string.cam_recording else R.string.cam_rec)
+        recButton.background = drawable(if (state.recording) R.drawable.bg_rec_active else R.drawable.bg_rec)
+        for ((code, chip) in propChips) {
+            val prop = state.props[code]
+            chip.text = "${chip.tag}\n${state.text(code)}"
+            chip.alpha = if (prop == null || prop.writable || code == SonyProps.BATTERY_LEVEL) 1f else 0.5f
+        }
+        refreshCameraPanel()
+    }
+
+    private fun refreshCameraPanel() {
+        if (!::cameraPanel.isInitialized) return
+        val show = cameraState.connected && topPanel.visibility == View.VISIBLE
+        cameraPanel.visibility = if (show) View.VISIBLE else View.GONE
+    }
+
+    /** 属性选择框：列出相机给的可选值；底部 −/＋ 一档 */
+    private fun showPropPicker(code: Int, title: String) {
+        val prop = cameraState.props[code]
+        if (prop == null) {
+            toast(getString(R.string.cam_prop_unavailable))
+            return
+        }
+        if (!prop.writable) toast(getString(R.string.cam_prop_readonly))
+        val values = prop.values
+        val labels = values.map { SonyProps.format(code, it) }.toTypedArray()
+        val checked = prop.current?.let { values.indexOf(it) } ?: -1
+        val builder = AlertDialog.Builder(this)
+            .setTitle(title + "：" + cameraState.text(code))
+            .setNeutralButton(R.string.cam_step_down) { _, _ -> sendCamera(CameraCommand.Step(code, -1)) }
+            .setPositiveButton(R.string.cam_step_up) { _, _ -> sendCamera(CameraCommand.Step(code, 1)) }
+            .setNegativeButton("取消", null)
+        if (labels.isNotEmpty()) {
+            builder.setSingleChoiceItems(labels, checked) { dialog, which ->
+                dialog.dismiss()
+                sendCamera(CameraCommand.SetValue(code, values[which]))
+            }
+        } else {
+            builder.setMessage(R.string.cam_no_value_list)
+        }
+        builder.show()
+    }
+
+    /**
+     * 单击画面：索尼 PTP 已连接且开启了触摸对焦时，把触点换算到画面坐标发给相机。
+     * 返回 false 表示没有处理（调用方改为切换 HUD）。
+     */
+    private fun touchFocus(x: Float, y: Float): Boolean {
+        if (!settings.touchFocus || !cameraState.connected || source !is CameraControl) return false
+        val rect = renderer.displayRect // GL 坐标，原点在左下
+        val left = rect[0].toFloat()
+        val top = (glView.height - rect[1] - rect[3]).toFloat()
+        var u = (x - left) / rect[2]
+        val v = (y - top) / rect[3]
+        if (u !in 0f..1f || v !in 0f..1f) return false
+        // 变形宽银幕拉伸：屏幕上的点换回相机画面坐标（与着色器的采样变换一致）
+        val d = settings.desqueeze.coerceAtLeast(1f)
+        if (d > 1.001f) u = 0.5f + (u - 0.5f) / d
+        sendCamera(CameraCommand.TouchFocus(u, v))
+        showFocusMarker(x, y)
+        return true
+    }
+
+    private fun showFocusMarker(x: Float, y: Float) {
+        focusMarker.animate().cancel()
+        focusMarker.translationX = x - focusMarker.layoutParams.width / 2f
+        focusMarker.translationY = y - focusMarker.layoutParams.height / 2f
+        focusMarker.alpha = 1f
+        focusMarker.scaleX = 1.3f
+        focusMarker.scaleY = 1.3f
+        focusMarker.visibility = View.VISIBLE
+        focusMarker.animate().scaleX(1f).scaleY(1f).setDuration(150).withEndAction {
+            focusMarker.animate().alpha(0f).setStartDelay(700).setDuration(300).withEndAction {
+                focusMarker.visibility = View.GONE
+            }
+        }
     }
 
     private fun updateFps(fps: Float) {
@@ -727,6 +1068,49 @@ class MainActivity : AppCompatActivity() {
             glView.requestRender()
         }
 
+        container.addView(sectionTitle(R.string.section_exposure))
+        addSwitch(container, R.string.switch_false_color, settings.falseColor) {
+            settings.falseColor = it
+            refreshPills()
+            glView.requestRender()
+        }
+        val scaleLabels = arrayOf(
+            getString(R.string.false_color_scale_ire),
+            getString(R.string.false_color_scale_slog3),
+        )
+        addChoiceRow(container, R.string.choice_false_color_scale, scaleLabels, settings.falseColorScale.ordinal) {
+            settings.falseColorScale = FalseColor.Scale.values()[it]
+            refreshScopeVisibility()
+            glView.requestRender()
+        }
+        addSwitch(container, R.string.switch_waveform, settings.waveform) {
+            settings.waveform = it
+            refreshPills()
+            glView.requestRender()
+        }
+        val waveLabels = arrayOf(
+            getString(R.string.waveform_mode_luma),
+            getString(R.string.waveform_mode_parade),
+            getString(R.string.waveform_mode_overlay),
+        )
+        addChoiceRow(container, R.string.choice_waveform_mode, waveLabels, settings.waveformMode) {
+            settings.waveformMode = it
+            refreshScopeVisibility()
+        }
+        addSwitch(container, R.string.switch_vectorscope, settings.vectorscope) {
+            settings.vectorscope = it
+            refreshPills()
+            glView.requestRender()
+        }
+        addSwitch(container, R.string.switch_histogram_rgb, settings.histogramRgb) {
+            settings.histogramRgb = it
+            refreshScopeVisibility()
+        }
+        addSwitch(container, R.string.switch_scopes_pre_lut, settings.scopesPreLut) {
+            settings.scopesPreLut = it
+            glView.requestRender()
+        }
+
         container.addView(sectionTitle(R.string.section_source))
         lateinit var sourceRow: TextView
         sourceRow = addActionRow(container, R.string.btn_input_source) {
@@ -743,6 +1127,9 @@ class MainActivity : AppCompatActivity() {
 
         // Type-C PTP 协议诊断（相机 USB 模式 = 电脑遥控/PC Remote）
         container.addView(sectionTitle(R.string.section_ptp))
+        addSwitch(container, R.string.switch_touch_focus, settings.touchFocus) {
+            settings.touchFocus = it
+        }
         addActionRow(container, R.string.btn_ptp_probe) { runPtpProbe() }
 
         container.addView(sectionTitle(R.string.section_params))
@@ -891,6 +1278,31 @@ class MainActivity : AppCompatActivity() {
             })
         }
         parent.addView(seek)
+    }
+
+    /** 一行「标签：当前值」，点开单选对话框 */
+    private fun addChoiceRow(
+        parent: LinearLayout,
+        labelRes: Int,
+        labels: Array<String>,
+        initial: Int,
+        onChange: (Int) -> Unit,
+    ) {
+        var current = initial.coerceIn(0, labels.size - 1)
+        lateinit var row: TextView
+        row = addActionRow(parent, labelRes) {
+            AlertDialog.Builder(this)
+                .setTitle(labelRes)
+                .setSingleChoiceItems(labels, current) { dialog, which ->
+                    dialog.dismiss()
+                    current = which
+                    row.text = getString(labelRes) + "：" + labels[which]
+                    onChange(which)
+                }
+                .setNegativeButton("取消", null)
+                .show()
+        }
+        row.text = getString(labelRes) + "：" + labels[current]
     }
 
     private fun addActionRow(
