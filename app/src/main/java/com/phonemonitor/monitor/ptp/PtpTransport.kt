@@ -83,11 +83,14 @@ class PtpTransport(private val pipe: BulkPipe) {
         var data: ByteArray? = null
         var dataLength = 0
         repeat(MAX_CONTAINERS_PER_TRANSACTION) {
-            val container = readContainer(timeoutMs, dataBuffer)
+            val container = readContainer(timeoutMs, dataBuffer, tid)
             when (container.type) {
                 TYPE_DATA -> {
-                    data = container.payload
-                    dataLength = container.size
+                    // 事务 ID 对不上的是上一个（超时放弃的）事务迟到的数据，丢弃继续读
+                    if (container.transactionId == tid) {
+                        data = container.payload
+                        dataLength = container.size
+                    }
                 }
                 TYPE_RESPONSE -> {
                     // 事务 ID 对不上的是上一个事务的迟到响应，丢弃继续读
@@ -143,7 +146,11 @@ class PtpTransport(private val pipe: BulkPipe) {
 
     // ---------------------------------------------------------------- read
 
-    private fun readContainer(timeoutMs: Int, dataBuffer: DataBufferProvider?): Container {
+    private fun readContainer(
+        timeoutMs: Int,
+        dataBuffer: DataBufferProvider?,
+        expectedTid: Int,
+    ): Container {
         // 第一段：至少要拿到 12 字节容器头
         var n: Int
         val carried = pending
@@ -170,8 +177,9 @@ class PtpTransport(private val pipe: BulkPipe) {
         check(length >= HEADER.toLong() && length <= MAX_CONTAINER) { "PTP 容器长度非法: $length" }
 
         val payloadSize = (length - HEADER).toInt()
-        // 数据容器优先用调用方的复用缓冲（实时取景每帧 ~150KB，避免反复分配）
-        val payload = if (type == TYPE_DATA && dataBuffer != null) {
+        // 数据容器优先用调用方的复用缓冲（实时取景每帧 ~150KB，避免反复分配）；
+        // 别的事务的迟到数据读进临时数组丢弃，不能覆盖调用方的缓冲
+        val payload = if (type == TYPE_DATA && dataBuffer != null && tid == expectedTid) {
             dataBuffer(payloadSize).also {
                 check(it.size >= payloadSize) { "缓冲区太小：${it.size} < $payloadSize" }
             }
@@ -226,7 +234,7 @@ class PtpTransport(private val pipe: BulkPipe) {
         /** 单次 bulkTransfer 上限（Android 9 以前超过 16384 会被截断）；是 512/1024 的整数倍 */
         private const val CHUNK = 16384
         private const val MAX_CONTAINER = 64L * 1024 * 1024
-        private const val MAX_CONTAINERS_PER_TRANSACTION = 4
+        private const val MAX_CONTAINERS_PER_TRANSACTION = 6
         private const val TYPE_COMMAND = 1
         private const val TYPE_DATA = 2
         private const val TYPE_RESPONSE = 3

@@ -57,10 +57,16 @@ app/src/main/java/com/phonemonitor/monitor/
 │   ├── PtpTransport.kt    # ISO 15740 PTP 容器/事务（USB bulk，包对齐读取，大数据阶段）
 │   ├── SonyPtpSession.kt  # 索尼会话：打开接口/OpenSession/SDIO 握手/取景对象/CloseSession
 │   ├── SonyLiveView.kt    # 取景对象解析（8 字节头 → JPEG 区间，纯 JVM，有单测）
-│   ├── PtpFrameSource.kt  # FrameSource：取景 JPEG → 画到 SurfaceTexture，自动重连
+│   ├── PtpFrameSource.kt  # FrameSource + CameraControl：取景 JPEG → SurfaceTexture，两帧之间执行控制命令
+│   ├── SonyProps.kt       # 0x9209 属性数据集解析、ISO/快门/光圈等格式化、CameraState/CameraCommand
+│   ├── SonyCameraController.kt # 设值（0x9205，失败退回 0x9207 步进）、录像键、触摸对焦
 │   └── PtpProbe.kt        # Type-C PTP 协议诊断（握手 + 试取一帧）
+├── scope/
+│   ├── FalseColor.kt      # 伪色刻度（IRE / S-Log3 档位）→ 256×1 查找表，S-Log3 编解码
+│   ├── ScopeAnalyzer.kt   # 直方图/波形/矢量统计（纯 JVM，有单测）
+│   └── ScopeProcessor.kt  # 渲染线程读回 → 后台线程统计 → 主线程回调
 ├── settings/MonitorSettings.kt
-└── ui/HistogramView.kt
+└── ui/                    # HistogramView / WaveformView / VectorscopeView / FalseColorLegendView
 
 app/src/main/assets/luts/            # 8 个索尼官方 Look LUT（内置，只读）
 app/src/test/java/.../lut/           # CubeParserTest / Lut3DTest
@@ -165,7 +171,7 @@ PTP Device Reset(0x66) + 清端点 HALT，并总是排空 IN 端点残留；事�
 
 这台机器**没有安装 git / JDK / Android SDK**，因此：
 
-- 推送用纯 Python 的 dulwich 脚本（SSH key 在 `.tools/keys/`，已 gitignore）：
+- 推送用纯 Python 的 dulwich 脚本（SSH key 放在 .tools/keys 目录，仅原 DSH 开发机有，已 gitignore；有 git 的机器直接 git push 即可）：
   ```bash
   python .tools/push_to_github.py --repo git@github.com:divercode/phone-monitor.git
   ```

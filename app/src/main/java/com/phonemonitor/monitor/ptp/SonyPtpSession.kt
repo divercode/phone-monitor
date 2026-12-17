@@ -121,26 +121,48 @@ class SonyPtpSession internal constructor(
         }
 
         var extOk = false
-        // 相机刚进遥控状态时可能还没准备好，按文档建议重试几次；v3.00 失败再退到 v2.00
-        attempts@ for (attempt in 1..3) {
+        // 相机刚进遥控状态时会先回 OK 但不带数据，要一直重试到拿到数据为止（libgphoto2 最多 20 次）；
+        // v3.00 被拒再退到 v2.00。数据开头的 u16 就是相机实际使用的协议版本
+        attempts@ for (attempt in 1..EXT_INFO_ATTEMPTS) {
             for (version in intArrayOf(PROTOCOL_V3, PROTOCOL_V2)) {
                 val resp = transport.transaction(SDIO_GET_EXT_DEVICE_INFO, intArrayOf(version, 1))
-                log(
-                    "SDIO_GetExtDeviceInfo(ver=0x${hex(version)}) " +
-                        "响应=0x${hex(resp.code)}（${responseHint(resp.code)}）" +
-                        " 数据 ${resp.data?.size ?: 0} 字节",
-                )
-                if (resp.code == RESPONSE_OK) {
+                if (attempt == 1 || resp.dataLength >= 2) {
+                    log(
+                        "SDIO_GetExtDeviceInfo(ver=0x${hex(version)}) 第 $attempt 次 " +
+                            "响应=0x${hex(resp.code)}（${responseHint(resp.code)}）" +
+                            " 数据 ${resp.dataLength} 字节",
+                    )
+                }
+                if (resp.code != RESPONSE_OK) continue
+                val data = resp.data
+                if (data != null && resp.dataLength >= 2) {
+                    protocolVersion = (data[0].toInt() and 0xFF) or ((data[1].toInt() and 0xFF) shl 8)
+                    log("相机协议版本 0x${hex(protocolVersion)}（${if (legacyProtocol) "v2 旧版" else "v3"}）")
                     extOk = true
                     break@attempts
                 }
+                break // OK 但还没有数据：同一版本稍后再试
             }
-            Thread.sleep(200)
+            Thread.sleep(EXT_INFO_RETRY_MS)
         }
-        if (!extOk) log("→ SDIO_GetExtDeviceInfo 未成功，继续尝试 phase3（部分固件可忽略）")
+        if (!extOk) log("→ SDIO_GetExtDeviceInfo 未拿到数据，继续尝试 phase3（部分固件可忽略）")
 
-        return sdioConnect(3, log)
+        if (!sdioConnect(3, log)) return false
+
+        // 让相机听从电脑而不是机身拨盘（libgphoto2 同样在 phase3 后写 0xD25A=1）。
+        // 不支持的机型会拒绝，不影响取景，只记日志
+        val priority = setPropValue(PROP_PRIORITY_MODE, 1, SonyProps.DTC_INT8)
+        log("设置 PC 优先模式(0xD25A=1) 响应=0x${hex(priority)}（${responseHint(priority)}）")
+        return true
     }
+
+    /** SDIO_GetExtDeviceInfo 返回的协议版本（0x012C = v3，0x00C8 = v2）；握手前为 0 */
+    @Volatile
+    var protocolVersion = 0
+        private set
+
+    /** 旧版（v2）协议：属性可写判断规则不同 */
+    val legacyProtocol: Boolean get() = protocolVersion != 0 && protocolVersion < PROTOCOL_V3
 
     private fun sdioConnect(phase: Int, log: (String) -> Unit): Boolean {
         val resp = transport.transaction(SDIO_CONNECT, intArrayOf(phase, 0, 0))
@@ -166,6 +188,30 @@ class SonyPtpSession internal constructor(
             timeoutMs = LIVE_VIEW_TIMEOUT_MS,
             dataBuffer = dataBuffer,
         )
+
+    /** SDIO_GetAllExtDevicePropInfo：读全部属性（ISO/快门/光圈/录制状态等） */
+    fun getAllProps(): Map<Int, SonyProp>? {
+        val resp = transport.transaction(SDIO_GET_ALL_EXT_DEVICE_PROP_INFO)
+        val data = resp.data ?: return null
+        if (resp.code != RESPONSE_OK) return null
+        return SonyProps.parseAll(data, resp.dataLength, legacyProtocol)
+    }
+
+    /** SDIO_SetExtDevicePropValue（0x9205）：按属性的数据类型写入绝对值，返回响应码 */
+    fun setPropValue(code: Int, value: Long, dataType: Int): Int =
+        transport.transaction(
+            SDIO_SET_EXT_DEVICE_PROP_VALUE,
+            intArrayOf(code),
+            dataOut = SonyProps.pack(value, dataType),
+        ).code
+
+    /** SDIO_ControlDevice（0x9207）：按键/步进/对焦点等控制项，返回响应码 */
+    fun controlDevice(code: Int, value: Long, dataType: Int): Int =
+        transport.transaction(
+            SDIO_CONTROL_DEVICE,
+            intArrayOf(code),
+            dataOut = SonyProps.pack(value, dataType),
+        ).code
 
     /** 关会话 + 释放接口 + 关连接。任何路径（含异常/拔线）都要走到这里 */
     fun close() {
@@ -206,7 +252,13 @@ class SonyPtpSession internal constructor(
 
         private const val SDIO_CONNECT = 0x9201
         private const val SDIO_GET_EXT_DEVICE_INFO = 0x9202
+        private const val SDIO_SET_EXT_DEVICE_PROP_VALUE = 0x9205
+        private const val SDIO_CONTROL_DEVICE = 0x9207
+        private const val SDIO_GET_ALL_EXT_DEVICE_PROP_INFO = 0x9209
         private const val PROP_LIVE_VIEW_STATUS = 0xD221
+        private const val PROP_PRIORITY_MODE = 0xD25A
+        private const val EXT_INFO_ATTEMPTS = 20
+        private const val EXT_INFO_RETRY_MS = 100L
 
         private const val PROTOCOL_V3 = 0x012C
         private const val PROTOCOL_V2 = 0x00C8
@@ -237,7 +289,7 @@ class SonyPtpSession internal constructor(
             manager: UsbManager,
             device: UsbDevice,
             log: (String) -> Unit,
-            /** 上次会话异常中断时为 true：先做 PTP 设备复位 + 清端点 HALT */
+            /** 上次会话异常中断时为 true：先做 PTP 设备复位 + 重置端点（清 HALT 与数据切换位） */
             reset: Boolean = false,
         ): SonyPtpSession? {
             val resolved = findInterface(device)
@@ -265,11 +317,14 @@ class SonyPtpSession internal constructor(
             }
             if (reset) {
                 log("上次传输中断，复位 USB PTP 管道…")
-                // PTP over USB 类请求 Device Reset (0x66)；再清两个 bulk 端点的 HALT
-                connection.controlTransfer(0x21, 0x66, 0, intf.id, null, 0, 1000)
-                for (ep in listOf(inEp, outEp)) {
-                    connection.controlTransfer(0x02, 0x01, 0, ep.address, null, 0, 1000)
-                }
+                // PTP over USB 类请求 Device Reset (0x66)
+                val devReset = connection.controlTransfer(0x21, 0x66, 0, intf.id, null, 0, 1000)
+                // 不能直接发 CLEAR_FEATURE(ENDPOINT_HALT) 控制包：那样只复位了相机一侧的
+                // DATA0/1 切换位，主机侧没变，两边错位后第一包数据会被静默丢掉。
+                // SET_INTERFACE 由内核处理，会同时复位两侧切换位并清 HALT
+                // （单 altsetting 设备 STALL 时内核自动退回逐个 clear_halt）
+                val setIntf = connection.setInterface(intf)
+                log("Device Reset 结果=$devReset，SET_INTERFACE ${if (setIntf) "成功" else "失败"}")
             }
             // 排空 IN 端点里上次残留的半截容器，否则第一个事务会读到垃圾数据
             val drain = ByteArray(16384)

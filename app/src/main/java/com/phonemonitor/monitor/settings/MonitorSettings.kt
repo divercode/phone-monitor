@@ -1,6 +1,7 @@
 package com.phonemonitor.monitor.settings
 
 import android.content.Context
+import com.phonemonitor.monitor.scope.FalseColor
 
 /**
  * 监看参数持久化（SharedPreferences）。
@@ -56,6 +57,48 @@ class MonitorSettings(context: Context) {
         get() = prefs.getBoolean(KEY_HISTOGRAM, false)
         set(value) = prefs.edit().putBoolean(KEY_HISTOGRAM, value).apply()
 
+    /** 直方图显示 R/G/B 三通道（false = 只显示亮度） */
+    var histogramRgb: Boolean
+        get() = prefs.getBoolean(KEY_HISTOGRAM_RGB, false)
+        set(value) = prefs.edit().putBoolean(KEY_HISTOGRAM_RGB, value).apply()
+
+    /** 伪色 */
+    var falseColor: Boolean
+        get() = prefs.getBoolean(KEY_FALSE_COLOR, false)
+        set(value) = prefs.edit().putBoolean(KEY_FALSE_COLOR, value).apply()
+
+    /** 伪色刻度：IRE（显示画面）或 S-Log3 档位（原始信号） */
+    var falseColorScale: FalseColor.Scale
+        get() = FalseColor.Scale.values().getOrElse(prefs.getInt(KEY_FALSE_COLOR_SCALE, 0)) {
+            FalseColor.Scale.IRE
+        }
+        set(value) = prefs.edit().putInt(KEY_FALSE_COLOR_SCALE, value.ordinal).apply()
+
+    /** 波形示波器 */
+    var waveform: Boolean
+        get() = prefs.getBoolean(KEY_WAVEFORM, false)
+        set(value) = prefs.edit().putBoolean(KEY_WAVEFORM, value).apply()
+
+    /** 波形模式：[WAVEFORM_LUMA] / [WAVEFORM_PARADE] / [WAVEFORM_RGB_OVERLAY] */
+    var waveformMode: Int
+        get() = prefs.getInt(KEY_WAVEFORM_MODE, WAVEFORM_LUMA)
+        set(value) = prefs.edit().putInt(KEY_WAVEFORM_MODE, value).apply()
+
+    /** 矢量示波器 */
+    var vectorscope: Boolean
+        get() = prefs.getBoolean(KEY_VECTORSCOPE, false)
+        set(value) = prefs.edit().putBoolean(KEY_VECTORSCOPE, value).apply()
+
+    /** 示波器测量 LUT 前的原始信号（false = 测套 LUT 后的显示画面） */
+    var scopesPreLut: Boolean
+        get() = prefs.getBoolean(KEY_SCOPES_PRE_LUT, false)
+        set(value) = prefs.edit().putBoolean(KEY_SCOPES_PRE_LUT, value).apply()
+
+    /** 索尼 PTP：单击画面触摸对焦（关闭时单击切换 HUD） */
+    var touchFocus: Boolean
+        get() = prefs.getBoolean(KEY_TOUCH_FOCUS, true)
+        set(value) = prefs.edit().putBoolean(KEY_TOUCH_FOCUS, value).apply()
+
     /** 低延迟模式：关闭垂直同步（可能轻微撕裂，但少约 1 帧显示延迟） */
     var lowLatency: Boolean
         get() = prefs.getBoolean(KEY_LOW_LATENCY, false)
@@ -89,6 +132,19 @@ class MonitorSettings(context: Context) {
         const val SOURCE_UVC = 0
         const val SOURCE_PTP = 1
         const val SOURCE_SYSTEM_CAMERA = 2
+
+        const val WAVEFORM_LUMA = 0
+        const val WAVEFORM_PARADE = 1
+        const val WAVEFORM_RGB_OVERLAY = 2
+
+        private const val KEY_HISTOGRAM_RGB = "histogram_rgb"
+        private const val KEY_FALSE_COLOR = "false_color"
+        private const val KEY_FALSE_COLOR_SCALE = "false_color_scale"
+        private const val KEY_WAVEFORM = "waveform"
+        private const val KEY_WAVEFORM_MODE = "waveform_mode"
+        private const val KEY_VECTORSCOPE = "vectorscope"
+        private const val KEY_SCOPES_PRE_LUT = "scopes_pre_lut"
+        private const val KEY_TOUCH_FOCUS = "touch_focus"
 
         private const val KEY_INPUT_SOURCE = "input_source"
         private const val PREFS_NAME = "monitor_settings"
