@@ -14,7 +14,7 @@
 ## 2. 当前状态（2026-12-27）
 
 - 远端：<https://github.com/divercode/phone-monitor>（public）
-- `main` = v0.12.4；分支 `feat/v0.13-ptp-photo-import` = v0.13.2（PTP 真机跑通、拍照导入套 LUT、画质选项）。
+- `main` = v1.0.0（首个正式版：PTP 真机跑通、拍照导入套 LUT、画质选项）。
 - 真机已验证：A7M4 直连 REDMI K90 Ultra（Android 17）取景、照片导入、画质切换、照片→视频拨档；
   vivo V2507A 直连识别不到相机（原因未定），经扩展坞可取景。
 - **未验证**：UVC 采集卡、实际总延迟、改 ISO/快门/白平衡、RAW/HEIF/连拍导入、自动降画质。
@@ -111,6 +111,6 @@ git 和 Python 没有打包，新机器需要自己装。
 
 1. 验完相机控制（ISO/快门/白平衡、视频→照片拨档），修左侧面板遮挡；再做视频导入套 LUT。
    失败时收集 `adb logcat -s PtpProbe PtpCameraSource PhotoImporter`。
-2. 合并 v0.13 分支到 main（先确认 CI 绿；合并后 main 上的 CI 会发布新的 `apk-latest`）。
+2. 新改动走分支 + PR，CI 绿再合并到 main；main 上的 CI 会更新 `apk-latest`。
 3. CI 签名：PR 构建和 main 构建用的 keystore 不同，而且 PR 构建也会覆盖 `apk-latest`，需要修 workflow。
 4. 有条件时测 UVC 采集卡；按 `docs/BUILD-CHECKLIST.md` 第 9 节逐项验收。

@@ -12,8 +12,8 @@ android {
         minSdk = 24
         targetSdk = 34
         // 发版规则：每次更新必须同时递增这两个值（见 docs/RELEASING.md）
-        versionCode = 26
-        versionName = "0.13.2"
+        versionCode = 27
+        versionName = "1.0.0"
     }
 
     buildFeatures {

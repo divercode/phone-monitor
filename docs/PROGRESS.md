@@ -1,6 +1,6 @@
 # 开发进度快照（交接给另一台开发机 / DSH）
 
-> 更新时间：2026-12-27 · 版本 **v0.13.2**（versionCode 26）
+> 更新时间：2026-12-27 · 版本 **v1.0.0**（versionCode 27）
 > 仓库：<https://github.com/divercode/phone-monitor>（public，默认分支 `main`）
 > 最近 CI：构建 + 单测通过，APK 自动发布到 Release `apk-latest`
 
@@ -30,6 +30,7 @@
 | 系统相机测试源 | ✅ 真机 | Camera2 预览 → 同一套 GL 渲染。v0.12.1 真机（vivo，1920×1440 @45fps）验证：画面方向/宽高比正确、无镜像；SurfaceTexture 矩阵已含传感器旋转，渲染层只按屏幕旋转反转（sensorLandscape 翻转时跟随） |
 
 > v0.12.1 真机修复：① 采样 SurfaceTexture 前把图像坐标 y 翻转（之前所有输入源都上下颠倒，系统相机靠“镜像+旋转”凑出来）；② 伪色整屏一个颜色——上传/建纹理固定用单元 3，不再把 2D 纹理混绑到 OES 单元 0 / 伪色单元 2；③ 横屏高度 ~360dp 放不下三个示波器竖排时自动改横排（之前矢量顶到顶栏、直方图被挤出屏幕）；④ 系统相机 attach 路径补权限检查。真机已验证：预览、峰值、斑马、网格、直方图、伪色、波形、矢量、三个示波器同时打开的横排布局、低延迟开关。
+> v1.0.0：首个正式版。内容同 v0.13.2：A7M4 Type-C PTP 取景真机可用、拍照自动导入并套 LUT、监看画质可调、机身拨盘切换正常。
 > v0.13.2：修复连接后机身的照片/视频切换和模式拨盘失效：不再长期设为电脑优先（0xD25A 平时为 0 = 听机身，只在改拨盘控制的参数时临时切换）；改光圈等待镜头动作后再确认，不再多跳一档。
 > v0.13.1：拍照后相机停取景超过 6 秒时不再误判断流重连（断流判定改为 12 秒，收到照片后重新计时）。照片导入已真机验证（A7M4 + REDMI K90 Ultra）：7008×4672 JPEG 20.8MB 传输约 0.75 秒、套 LUT 约 0.9 秒，EXIF 保留；RAW/HEIF/连拍未测。
 > v0.13.0：索尼 PTP 新增**拍照自动导入**（照片经 USB 传到相册 PhoneMonitor，原文件一份，可另存一份套当前 LUT 的 JPEG，保留 EXIF；RAW 只存原文件）与**监看画质**选项（自动 / 高 1024 宽 / 标准 640 宽，自动模式跟不上 30fps 时降档）。实现：`ptp/PhotoReceiver`（0xD215 > 0x8000 时从 0xFFFFC001 边收边写文件，0xD222 改为电脑+相机）、`photo/`（CPU 三线性套 LUT、EXIF 搬运、MediaStore）、`ptp/LiveViewQuality`（0xD26A）。画质切换已在 A7M4 + REDMI 真机验证。
@@ -84,7 +85,7 @@
 
 ## 6. 当前版本与发布
 
-- `versionCode 26` / `versionName 0.13.2`
+- `versionCode 27` / `versionName 1.0.0`
 - 换机交接：根目录 `CLAUDE.md`（真机调试经验、本地环境坑、下一步）
 - APK（公开直链，免登录）：
   `https://github.com/divercode/phone-monitor/releases/download/apk-latest/app-debug.apk`
