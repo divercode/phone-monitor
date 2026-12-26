@@ -11,7 +11,7 @@ import android.util.Log
  *
  * 与取流共用 [SonyPtpSession]，逐步记录响应码与 USB 拓扑：
  *   发现设备/拓扑 → 申请 USB 权限 → claim 接口 → OpenSession → GetDeviceInfo
- *   → SDIO 握手 → 读 0xD221 → 试取一帧实时取景（0xFFFFC002）→ CloseSession
+ *   → SDIO 握手 → 读全部属性(0x9209) → 试取一帧实时取景（0xFFFFC002）→ CloseSession
  */
 object PtpProbe {
 
@@ -76,11 +76,10 @@ object PtpProbe {
                 log("索尼 SDIO 握手…")
                 if (!session.handshake(::log)) return Result(lines, false)
 
-                val prop = session.liveViewStatus()
+                val props = session.getAllProps()
                 log(
-                    "GetDevicePropValue(0xD221 LIVE_VIEW_STATUS) 响应=0x${SonyPtpSession.hex(prop.code)}" +
-                        "（${SonyPtpSession.responseHint(prop.code)}）" +
-                        " 数据=${prop.data?.joinToString(" ") { "%02X".format(it) } ?: "无"}",
+                    "读取相机属性(0x9209)：${props?.size ?: 0} 个，取景状态 0xD221=" +
+                        (props?.get(SonyProps.LIVE_VIEW_STATUS)?.current ?: "无"),
                 )
 
                 session.startEventPump(::log)

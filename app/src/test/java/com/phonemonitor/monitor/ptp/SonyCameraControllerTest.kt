@@ -35,12 +35,13 @@ class SonyCameraControllerTest {
 
     @Test
     fun secondEnumListReplacesFirst() {
-        val c = connected(FakeSonyCamera(secondEnumList = true))
+        val camera = FakeSonyCamera(secondEnumList = true)
+        val c = connected(camera)
         // 第一个列表只有 1 个值；解析器应改用第二个（完整）列表，且后续属性不错位
         assertEquals(7, c.props.getValue(SonyProps.ISO).values.size)
         assertEquals(5, c.props.getValue(SonyProps.F_NUMBER).values.size)
         assertEquals(280L, c.props.getValue(SonyProps.F_NUMBER).current)
-        assertEquals(5, c.props.size)
+        assertEquals(camera.props.size, c.props.size)
     }
 
     @Test
@@ -51,6 +52,33 @@ class SonyCameraControllerTest {
         assertEquals(3200L, camera.props.getValue(0xD21E).current)
         assertEquals("3200", c.state.text(SonyProps.ISO))
         assertTrue(camera.controls.isEmpty())
+    }
+
+    @Test
+    fun dialControlledValueUsesPcPriorityThenRestoresDial() {
+        val camera = FakeSonyCamera(dialControlled = setOf(SonyProps.SHUTTER_SPEED))
+        val c = connected(camera)
+        c.execute(CameraCommand.SetValue(SonyProps.SHUTTER_SPEED, (1L shl 16) or 200))
+        assertEquals((1L shl 16) or 200, camera.props.getValue(0xD20D).current)
+        assertEquals(0L, camera.priorityMode) // 改完必须把控制权还给机身拨盘
+        assertTrue(camera.controls.isEmpty())
+    }
+
+    @Test
+    fun rejectedValueAlsoRestoresDial() {
+        val camera = FakeSonyCamera(absoluteSetSupported = false)
+        val c = connected(camera)
+        c.execute(CameraCommand.SetValue(SonyProps.ISO, 12345))
+        assertEquals(0L, camera.priorityMode)
+    }
+
+    @Test
+    fun slowApertureIsNotSteppedTwice() {
+        val camera = FakeSonyCamera(settleReads = 4)
+        val c = connected(camera)
+        c.execute(CameraCommand.SetValue(SonyProps.F_NUMBER, 400))
+        assertEquals(400L, camera.props.getValue(0x5007).current)
+        assertTrue(camera.controls.isEmpty()) // 没有多余的步进
     }
 
     @Test

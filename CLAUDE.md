@@ -11,17 +11,21 @@
 （电脑遥控模式，可拿 S-Log3）、手机系统相机（测试用）。之后统一走 GLES2 渲染，提供 LUT、
 峰值、斑马、网格、伪色、波形、矢量、直方图。Kotlin，UI 全部用代码构建，无 XML 布局。
 
-## 2. 当前状态（2026-12-07）
+## 2. 当前状态（2026-12-27）
 
 - 远端：<https://github.com/divercode/phone-monitor>（public）
-- `main` = v0.11.0（`f72ef5a`）。
-- **PR 分支 `feat/v0.12-exposure-tools-camera-control` = v0.12.4，CI 已通过，尚未合并到 main。**
-  v0.12.4 按 libgphoto2 修正了 PTP 握手/取景细节（PC 优先 0xD25A、扩展信息重试、迟到容器、SET_INTERFACE 复位），见 PROGRESS。
-  v0.12.0 新增曝光工具（伪色/波形/矢量/RGB 直方图）和 PTP 相机控制；v0.12.1 是真机调试后的修复。
-- 已在真机（vivo，Android，MTK，2800×1260）用**系统相机**验证：预览方向/宽高比、峰值、斑马、
-  网格、直方图、伪色、波形、矢量、三个示波器同时打开的布局、LUT 开关、低延迟开关。
-- **未验证**：UVC 采集卡、真实 A7M4 的 PTP 取景与相机控制、实际延迟。
-  v0.12.1 修了"所有输入源画面上下颠倒"的问题，所以接上真相机后**第一件事是确认 PTP/UVC 画面方向正确**。
+- `main` = v0.12.4；分支 `feat/v0.13-ptp-photo-import` = v0.13.2（PTP 真机跑通、拍照导入套 LUT、画质选项）。
+- 真机已验证：A7M4 直连 REDMI K90 Ultra（Android 17）取景、照片导入、画质切换、照片→视频拨档；
+  vivo V2507A 直连识别不到相机（原因未定），经扩展坞可取景。
+- **未验证**：UVC 采集卡、实际总延迟、改 ISO/快门/白平衡、RAW/HEIF/连拍导入、自动降画质。
+- 已知问题：左侧相机面板遮住状态栏文字；切换输入源后彩条比例沿用旧源；静态彩条下示波器可能空白。
+
+### A7M4 PTP 的坑（真机确认）
+- **不要用标准 GetDevicePropValue(0x1015)**：相机不回错误码而是 STALL 端点，之后全部「USB 写入失败」。
+  索尼属性一律从 0x9209 读。
+- **0xD25A 平时必须为 0**（听机身）。写 1（听电脑）会让照片/视频切换和模式拨盘失效，只能临时切换。
+- 0xD215 没到 0x8000 以上时不能读 0xFFFFC001；拍完照相机可能 6 秒以上不出取景，不是断流。
+- vivo「相册」会弹窗申请访问相机，要点取消；vivo 会过滤应用日志，查 PTP 优先用小米手机。
 
 ## 3. 渲染层约定（改 `gl/` 前必读）
 
@@ -105,8 +109,8 @@ git 和 Python 没有打包，新机器需要自己装。
 
 ## 7. 下一步（按优先级）
 
-1. 接 A7M4（USB 模式选电脑遥控）测 PTP：画面方向、帧率、状态栏里的 USB/解码耗时、相机控制。
-   失败时收集 `adb logcat -s PtpProbe PtpCameraSource`。
-2. 合并 PR 分支到 main（先确认 CI 绿；合并后 main 上的 CI 会发布新的 `apk-latest`）。
+1. 验完相机控制（ISO/快门/白平衡、视频→照片拨档），修左侧面板遮挡；再做视频导入套 LUT。
+   失败时收集 `adb logcat -s PtpProbe PtpCameraSource PhotoImporter`。
+2. 合并 v0.13 分支到 main（先确认 CI 绿；合并后 main 上的 CI 会发布新的 `apk-latest`）。
 3. CI 签名：PR 构建和 main 构建用的 keystore 不同，而且 PR 构建也会覆盖 `apk-latest`，需要修 workflow。
 4. 有条件时测 UVC 采集卡；按 `docs/BUILD-CHECKLIST.md` 第 9 节逐项验收。

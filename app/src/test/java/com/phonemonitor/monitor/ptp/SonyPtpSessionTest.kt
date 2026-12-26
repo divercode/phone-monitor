@@ -29,18 +29,19 @@ class SonyPtpSessionTest {
         s.getDeviceInfo(::log) // 1024 字节容器 + ZLP
         assertTrue(s.handshake(::log))
         assertTrue(camera.liveViewReady)
-        // 握手顺序：phase1 → phase2 → GetExtDeviceInfo → phase3 → PC 优先(0x9205/0xD25A)
+        // 握手顺序：phase1 → phase2 → GetExtDeviceInfo → phase3 → 机身优先(0x9205/0xD25A)
         assertEquals(
             listOf(0x1002, 0x1001, 0x9201, 0x9201, 0x9202, 0x9201, 0x9205),
             camera.commands,
         )
-        assertEquals(1L, camera.priorityMode)
+        // 必须是 0：写 1 会让机身的照片/视频切换失效
+        assertEquals(0L, camera.priorityMode)
         assertEquals(0x012C, s.protocolVersion)
         assertFalse(s.legacyProtocol)
 
-        val status = s.liveViewStatus()
-        assertEquals(SonyPtpSession.RESPONSE_OK, status.code)
-        assertArrayEquals(byteArrayOf(1), status.data)
+        // 握手后先读属性再取景（与 PtpFrameSource 顺序一致），端点不能被 STALL
+        assertEquals(camera.props.keys, s.getAllProps()!!.keys)
+        assertFalse(camera.stalled)
 
         repeat(3) {
             val frame = s.getLiveViewObject()
@@ -121,7 +122,7 @@ class SonyPtpSessionTest {
         }
         assertEquals(4, requests)
         // 普通事务不受影响，仍用独立数组
-        assertEquals(SonyPtpSession.RESPONSE_OK, s.liveViewStatus().code)
+        assertNotNull(s.getAllProps())
         s.close()
     }
 

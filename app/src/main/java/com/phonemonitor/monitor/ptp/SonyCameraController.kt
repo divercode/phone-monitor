@@ -52,17 +52,37 @@ class SonyCameraController(
     private fun name(code: Int) = "0x" + Integer.toHexString(code).uppercase()
 
     fun setValue(code: Int, target: Long) {
-        val prop = props[code]
-        if (prop?.current == target) return
-        val resp = session.setPropValue(code, target, dataTypeOf(code))
-        log("设置 ${name(code)} = ${SonyProps.format(code, target)}：响应 0x${SonyPtpSession.hex(resp)}")
-        if (resp == SonyPtpSession.RESPONSE_OK) {
-            sleep(SETTLE_MS) // 相机应用新值需要一点时间
-            refresh()
-            // 有的机身返回 OK 但不生效（只认步进），读回确认
-            if (props[code]?.current == target || props[code] == null) return
+        if (props[code]?.current == target) return
+        if (trySet(code, target)) return
+        // 由机身拨盘决定的参数要先切到电脑优先才能改；改完必须切回，否则拨盘失效
+        val switched = session.setPcPriority(true) == SonyPtpSession.RESPONSE_OK
+        if (switched && trySet(code, target)) {
+            session.setPcPriority(false)
+            return
         }
         stepToward(code, target)
+        if (switched) session.setPcPriority(false)
+    }
+
+    /** 写绝对值并读回确认：有的机身返回 OK 但不生效（只认步进） */
+    private fun trySet(code: Int, target: Long): Boolean {
+        val resp = session.setPropValue(code, target, dataTypeOf(code))
+        log("设置 ${name(code)} = ${SonyProps.format(code, target)}：响应 0x${SonyPtpSession.hex(resp)}")
+        if (resp != SonyPtpSession.RESPONSE_OK) return false
+        return waitUntil(code) { it == null || it == target }
+    }
+
+    /**
+     * 等相机把新值反映到属性里。光圈要等镜头动作，60ms 就读回会误以为没生效，
+     * 接着多发一次步进、多跳一档。
+     */
+    private fun waitUntil(code: Int, done: (Long?) -> Boolean): Boolean {
+        repeat(SETTLE_TRIES) {
+            sleep(SETTLE_MS)
+            refresh()
+            if (done(props[code]?.current)) return true
+        }
+        return false
     }
 
     /** 按枚举顺序一档一档走到目标值（最多 [MAX_STEPS] 步） */
@@ -70,7 +90,8 @@ class SonyCameraController(
         repeat(MAX_STEPS) {
             val prop = props[code] ?: return
             val values = prop.values
-            val cur = values.indexOf(prop.current ?: return)
+            val before = prop.current ?: return
+            val cur = values.indexOf(before)
             val want = values.indexOf(target)
             if (cur < 0 || want < 0 || cur == want) return
             val resp = session.controlDevice(code, if (want > cur) STEP_UP else STEP_DOWN, SonyProps.DTC_UINT8)
@@ -78,9 +99,7 @@ class SonyCameraController(
                 log("步进 ${name(code)} 被拒绝：响应 0x${SonyPtpSession.hex(resp)}")
                 return
             }
-            val before = prop.current
-            refresh()
-            if (props[code]?.current == before) {
+            if (!waitUntil(code) { it != before }) {
                 log("步进 ${name(code)} 后数值没变（相机当前模式下该项可能不可调）")
                 return
             }
@@ -135,6 +154,7 @@ class SonyCameraController(
         const val BUTTON_UP = 1L
         private const val BUTTON_HOLD_MS = 120L
         private const val HALF_PRESS_MS = 300L
-        private const val SETTLE_MS = 60L
+        private const val SETTLE_MS = 80L
+        private const val SETTLE_TRIES = 8
     }
 }

@@ -99,6 +99,21 @@ class MonitorSettings(context: Context) {
         get() = prefs.getBoolean(KEY_TOUCH_FOCUS, true)
         set(value) = prefs.edit().putBoolean(KEY_TOUCH_FOCUS, value).apply()
 
+    /** 索尼 PTP 取景画质：0 = 自动（流畅优先），1 = 高，2 = 标准 */
+    var liveViewQuality: Int
+        get() = prefs.getInt(KEY_LIVE_VIEW_QUALITY, 0)
+        set(value) = prefs.edit().putInt(KEY_LIVE_VIEW_QUALITY, value).apply()
+
+    /** 索尼 PTP：拍照后自动把照片传到手机相册 */
+    var photoImport: Boolean
+        get() = prefs.getBoolean(KEY_PHOTO_IMPORT, false)
+        set(value) = prefs.edit().putBoolean(KEY_PHOTO_IMPORT, value).apply()
+
+    /** 导入照片时另存一份套当前 LUT 的版本 */
+    var photoLut: Boolean
+        get() = prefs.getBoolean(KEY_PHOTO_LUT, true)
+        set(value) = prefs.edit().putBoolean(KEY_PHOTO_LUT, value).apply()
+
     /** 低延迟模式：关闭垂直同步（可能轻微撕裂，但少约 1 帧显示延迟） */
     var lowLatency: Boolean
         get() = prefs.getBoolean(KEY_LOW_LATENCY, false)
@@ -144,6 +159,9 @@ class MonitorSettings(context: Context) {
         private const val KEY_WAVEFORM_MODE = "waveform_mode"
         private const val KEY_VECTORSCOPE = "vectorscope"
         private const val KEY_SCOPES_PRE_LUT = "scopes_pre_lut"
+        private const val KEY_LIVE_VIEW_QUALITY = "live_view_quality"
+        private const val KEY_PHOTO_IMPORT = "photo_import"
+        private const val KEY_PHOTO_LUT = "photo_lut"
         private const val KEY_TOUCH_FOCUS = "touch_focus"
 
         private const val KEY_INPUT_SOURCE = "input_source"

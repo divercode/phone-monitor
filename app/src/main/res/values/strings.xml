@@ -45,9 +45,15 @@
     <string name="source_ptp">索尼 Type-C PTP（相机 USB 模式 = 电脑遥控，带 S-Log3）</string>
     <string name="source_system_camera">手机系统相机（测试用）</string>
     <string name="switch_camera_full_frame">系统相机：全画幅 4:3（避免上下裁剪）</string>
-    <string name="section_ptp">索尼 Type-C PTP（触摸对焦 / 协议诊断）</string>
+    <string name="section_ptp">索尼 Type-C PTP（画质 / 照片导入 / 触摸对焦 / 诊断）</string>
     <string name="btn_ptp_probe">运行 PTP 协议诊断</string>
     <string name="switch_touch_focus">单击画面触摸对焦（双击切换界面）</string>
+    <string name="choice_live_view_quality">监看画质</string>
+    <string name="quality_auto">自动（流畅优先）</string>
+    <string name="quality_high">高</string>
+    <string name="quality_standard">标准</string>
+    <string name="switch_photo_import">拍照后自动传到手机相册（相机同时存卡）</string>
+    <string name="switch_photo_lut">导入照片时另存一张套当前 LUT 的</string>
     <string name="cam_rec">● REC</string>
     <string name="cam_recording">■ 录制中</string>
     <string name="cam_iso">ISO</string>

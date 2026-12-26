@@ -22,7 +22,7 @@ A7M4 实机联调（我这边没有相机）。
 | PTP 容器 | 12 字节头：`length(u32) / type(u16) / code(u16) / transaction_id(u32)`；命令、数据、响应三类；参数上限 5 个 u32 | 大 payload 按 PTP 规则连续多包 |
 | 会话 | `OpenSession(0x1002)` → `GetDeviceInfo(0x1001)` | 标准 PTP |
 | 索尼握手 | `SDIO_CONNECT(0x9201)` 参数 `(phase,0,0)`，依次 phase 1/2/3 → `SDIO_GET_EXT_DEVICE_INFO(0x9202)` 参数 `(协议版本,1)` 拿属性/控制表 | 协议版本 `0x00C8`(v2.00) / `0x012C`(v3.00) |
-| 取景就绪 | 读属性 **`0xD221` LIVE_VIEW_STATUS**，等到 ready（参考实现超时 10s） | 变更事件 `0xC203` 带 `0xD221` |
+| 取景就绪 | 从 0x9209 全部属性里取 **`0xD221` LIVE_VIEW_STATUS**（不能用标准 0x1015 单独读，A7M4 会 STALL 端点） | 变更事件 `0xC203` 带 `0xD221` |
 | 取帧 | **`GET_OBJECT(0x1009)`**，对象句柄 **`0xFFFFC002`** | 每帧超时约 2.5s |
 | 帧格式 | 对象 = 8 字节头（JPEG 偏移 u32 + 大小 u32，小端）+ JPEG（以 `FFD8` 开头）；v3.00 机身在 JPEG 字段后追加对焦框信息 | — |
 | 取景规格 | 分辨率/帧率由相机决定（参考：a7 III 为 1024x680 @ ~15fps） | — |
@@ -53,7 +53,7 @@ A7M4 实机联调（我这边没有相机）。
 
 - **M4.1 连通性验证**（不需要出画面，可先验证相机是否认）：
   USB 发现/授权 → claim 接口 → `OpenSession` → `GetDeviceInfo` → 索尼三步握手 →
-  `SDIO_GET_EXT_DEVICE_INFO` → 读 `0xD221`。成功即打印协议版本与属性表。
+  `SDIO_GET_EXT_DEVICE_INFO` → 读全部属性 `0x9209`（含 `0xD221`）。成功即打印协议版本与属性表。
 - **M4.2 出画面**：`GET_OBJECT(0xFFFFC002)` 循环取帧 → 解析 8 字节头 → JPEG 解码 →
   GL 2D 纹理 → 现有 LUT/峰值/斑马/网格/直方图全部复用。
 - **M4.3 稳定性与控制**：取景就绪等待、事件监听、超时/断线恢复、会话清理；
