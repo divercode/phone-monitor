@@ -62,6 +62,14 @@ class PtpFrameSource(context: Context) : FrameSource, CameraControl {
     @Volatile
     override var cameraStateListener: ((CameraState) -> Unit)? = null
 
+    /** 取景画质：[LiveViewQuality.AUTO] / HIGH_QUALITY / STANDARD，改动随时生效 */
+    @Volatile
+    var qualityMode: Int = LiveViewQuality.AUTO
+
+    /** 拍照自动导入；null = 不导入 */
+    @Volatile
+    var photoListener: PhotoListener? = null
+
     override fun send(command: CameraCommand) {
         // 积压太多说明相机没响应，丢掉旧的，只保留最近的操作
         while (commands.size >= MAX_PENDING_COMMANDS) commands.poll()
@@ -164,16 +172,11 @@ class PtpFrameSource(context: Context) : FrameSource, CameraControl {
                 status(gen, FrameSource.Status.ERROR, "索尼握手失败：确认 USB 模式 = 电脑遥控")
                 return true
             }
-            runCatching { session.liveViewStatus() }.onSuccess { resp ->
-                log(
-                    "LIVE_VIEW_STATUS(0xD221) 响应=0x${SonyPtpSession.hex(resp.code)} 数据=" +
-                        (resp.data?.joinToString(" ") { "%02X".format(it) } ?: "无"),
-                )
-            }
             session.startEventPump(::log)
             commands.clear() // 上一次连接时排队、没来得及执行的命令作废
             val controller = SonyCameraController(session, ::log)
-            if (runCatching { controller.refresh() }.getOrDefault(false)) {
+            // 传输异常不能吞掉：端点 STALL 后这个会话已经不可用，要抛出去复位重连
+            if (controller.refresh()) {
                 log("读到 ${controller.props.size} 个相机属性")
                 publish(gen, controller.state)
             } else {
@@ -210,9 +213,17 @@ class PtpFrameSource(context: Context) : FrameSource, CameraControl {
         var failures = 0
         var failingSince = 0L
         var lastRefresh = SystemClock.elapsedRealtime()
+        val photos = PhotoReceiver(session, controller, ::log)
+        val quality = LiveViewQuality(session, controller, ::log)
+        logProps(controller, SonyProps.LIVE_VIEW_QUALITY, SonyProps.STILL_DESTINATION, SonyProps.OBJECT_IN_MEMORY)
         try {
             while (alive(gen)) {
-                lastRefresh = serviceControls(gen, controller, lastRefresh)
+                val photosBefore = photos.receivedCount
+                lastRefresh = serviceControls(gen, controller, photos, lastRefresh)
+                // 刚拍完相机会停几秒取景（存卡 / 自动检视），不算断流，重新计时
+                if (photos.receivedCount != photosBefore) failures = 0
+                quality.update(qualityMode, stats.overloadedSeconds.get())
+                stats.quality = controller.props[SonyProps.LIVE_VIEW_QUALITY]?.current
                 var taken: ByteArray? = null
                 val t0 = SystemClock.elapsedRealtimeNanos()
                 val resp = session.getLiveViewObject { size ->
@@ -273,7 +284,12 @@ class PtpFrameSource(context: Context) : FrameSource, CameraControl {
      * 两帧之间执行排队的控制命令，并定时刷新相机属性。返回新的「上次刷新时间」。
      * USB 传输异常照常抛出（会话重连）；属性解析失败只影响显示。
      */
-    private fun serviceControls(gen: Int, controller: SonyCameraController, lastRefresh: Long): Long {
+    private fun serviceControls(
+        gen: Int,
+        controller: SonyCameraController,
+        photos: PhotoReceiver,
+        lastRefresh: Long,
+    ): Long {
         var executed = false
         while (alive(gen)) {
             val command = commands.poll() ?: break
@@ -284,6 +300,7 @@ class PtpFrameSource(context: Context) : FrameSource, CameraControl {
         if (!executed && now - lastRefresh < PROPS_REFRESH_MS) return lastRefresh
         if (!executed) controller.refresh() // execute 里已经刷新过
         publish(gen, controller.state)
+        photoListener?.let { listener -> photos.poll(listener) { alive(gen) } }
         return now
     }
 
@@ -294,6 +311,10 @@ class PtpFrameSource(context: Context) : FrameSource, CameraControl {
         val fetchCount = AtomicInteger()
         val bytes = AtomicLong()
         val dropped = AtomicInteger()
+        val overloadedSeconds = AtomicInteger()
+
+        @Volatile
+        var quality: Long? = null
     }
 
     private fun decodeLoop(
@@ -346,13 +367,19 @@ class PtpFrameSource(context: Context) : FrameSource, CameraControl {
                     val fetchMs = if (fetches > 0) stats.fetchNanos.getAndSet(0) / 1e6 / fetches else 0.0
                     val kb = if (fetches > 0) stats.bytes.getAndSet(0) / 1024.0 / fetches else 0.0
                     val dropped = stats.dropped.getAndSet(0)
+                    val decodeMs = decodeNanos / 1e6 / decoded
+                    if (maxOf(fetchMs, decodeMs) > LiveViewQuality.FRAME_BUDGET_MS) {
+                        stats.overloadedSeconds.incrementAndGet()
+                    } else {
+                        stats.overloadedSeconds.set(0)
+                    }
                     status(
                         gen,
                         FrameSource.Status.CONNECTED,
                         String.format(
                             Locale.US,
-                            "索尼 PTP %dx%d · USB %.0fms · 解码 %.0fms · %.0fKB%s",
-                            lastW, lastH, fetchMs, decodeNanos / 1e6 / decoded, kb,
+                            "索尼 PTP %dx%d%s · USB %.0fms · 解码 %.0fms · %.0fKB%s",
+                            lastW, lastH, LiveViewQuality.label(stats.quality), fetchMs, decodeMs, kb,
                             if (dropped > 0) " · 丢$dropped" else "",
                         ),
                     )
@@ -441,6 +468,17 @@ class PtpFrameSource(context: Context) : FrameSource, CameraControl {
 
     private fun log(message: String) = Log.i(TAG, message)
 
+    /** 连接时记下几个关键属性的当前值和可选值，方便对照不同机身 */
+    private fun logProps(controller: SonyCameraController, vararg codes: Int) {
+        for (code in codes) {
+            val p = controller.props[code]
+            log(
+                "属性 0x${SonyPtpSession.hex(code)}：" +
+                    if (p == null) "无" else "当前 ${p.current}，可选 ${p.values.joinToString()}，可写 ${p.writable}",
+            )
+        }
+    }
+
     /** 分段睡眠，stop 后最多 100ms 就能退出 */
     private fun pause(gen: Int, ms: Long) {
         var left = ms
@@ -455,7 +493,8 @@ class PtpFrameSource(context: Context) : FrameSource, CameraControl {
         private const val TAG = "PtpCameraSource"
         private const val RECONNECT_DELAY_MS = 1500L
         private const val MAX_CONSECUTIVE_FAILURES = 60
-        private const val MAX_FAILING_MS = 6000L
+        /** 拍照后相机可能 6 秒以上不出取景（真机实测），太短会误判断流；真断线会直接抛异常，不靠它 */
+        private const val MAX_FAILING_MS = 12_000L
 
         /**
          * 取帧失败后的等待（与 libgphoto2 一致）：0x2009 对象句柄无效 = 这一帧还没生成，等 50ms；

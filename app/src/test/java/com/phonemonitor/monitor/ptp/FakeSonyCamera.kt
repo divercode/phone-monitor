@@ -28,6 +28,10 @@ class FakeSonyCamera(
     private var extInfoEmptyReplies: Int = 0,
     /** 是否认识 0xD25A PC 优先模式 */
     private val priorityModeSupported: Boolean = true,
+    /** 由机身拨盘决定的属性：只有电脑优先时才接受写入 */
+    private val dialControlled: Set<Int> = emptySet(),
+    /** 新值要过几次读取才反映出来（镜头光圈动作有延迟） */
+    private val settleReads: Int = 0,
 ) : BulkPipe {
 
     /** 写入过的 0xD25A 值（null = 没写过） */
@@ -54,14 +58,43 @@ class FakeSonyCamera(
         0x5007 to Prop(0x0004, 280, longArrayOf(180, 200, 280, 400, 560)),
         0x5010 to Prop(0x0003, 0, longArrayOf(-1000, -700, -300, 0, 300, 700, 1000)),
         0xD21D to Prop(0x0002, 0, longArrayOf(0, 1)),
+        0xD215 to Prop(0x0004, 0, longArrayOf(0)),
+        0xD26A to Prop(0x0002, 1, longArrayOf(1, 2)),
+        0xD222 to Prop(0x0004, 0x10, longArrayOf(1, 0x11, 0x10)),
     )
+
+    private val photos = ArrayDeque<Pair<String, ByteArray>>()
+
+    /** 模拟按快门：照片进入相机内存，等主机来取 */
+    fun takePhoto(name: String, data: ByteArray) {
+        photos.addLast(name to data)
+        updatePhotoCount()
+    }
+
+    private fun updatePhotoCount() {
+        props.getValue(0xD215).current = if (photos.isEmpty()) 0 else 0x8000L + photos.size
+    }
+
+    private fun objectInfo(name: String, size: Int): ByteArray {
+        val bb = ByteBuffer.allocate(53 + (name.length + 1) * 2 + 3).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putShort(4, (if (name.endsWith(".JPG")) 0x3801 else 0xB101).toShort())
+        bb.putInt(8, size)
+        bb.put(52, (name.length + 1).toByte())
+        name.forEachIndexed { i, c -> bb.putChar(53 + i * 2, c) }
+        return bb.array()
+    }
 
     /** 收到的 ControlDevice 记录：(属性码, 数据) */
     val controls = mutableListOf<Pair<Int, ByteArray>>()
     var halfPresses = 0
     var afPosition: Long? = null
 
+    private var settling: Triple<Prop, Long, Int>? = null
     private var pendingDataCommand: Triple<Int, Int, IntArray>? = null
+
+    /** 端点已 STALL：复位前所有收发都立即失败 */
+    var stalled = false
+        private set
 
     val commands = mutableListOf<Int>()
     var closeCount = 0
@@ -85,6 +118,7 @@ class FakeSonyCamera(
     override val outPacketSize: Int get() = packetSize
 
     override fun write(buffer: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int {
+        if (stalled) return -1
         if (length == 0) return 0
         val bb = ByteBuffer.wrap(buffer, offset, length).order(ByteOrder.LITTLE_ENDIAN)
         val len = bb.int
@@ -112,6 +146,7 @@ class FakeSonyCamera(
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int {
+        if (stalled) return -1
         if (current == null) {
             if (pendingZlp) {
                 pendingZlp = false
@@ -182,12 +217,19 @@ class FakeSonyCamera(
                     respond(0x2006, tid)
                 }
             }
-            0x1015 -> {
-                sendData(code, tid, byteArrayOf(if (liveViewReady) 1 else 0))
+            // 真机（A7M4）不支持标准 GetDevicePropValue：不回错误码，直接 STALL 端点
+            0x1015 -> stalled = true
+            0x1008 -> {
+                val (name, data) = checkNotNull(photos.firstOrNull()) { "没有照片时读 0xFFFFC001 会卡死真机" }
+                sendData(code, tid, objectInfo(name, data.size))
                 respond(OK, tid)
             }
             0x1009 -> {
-                if (params[0] != 0xFFFFC002.toInt()) {
+                if (params[0] == 0xFFFFC001.toInt()) {
+                    sendData(code, tid, photos.removeFirst().second)
+                    updatePhotoCount()
+                    respond(OK, tid)
+                } else if (params[0] != 0xFFFFC002.toInt()) {
                     respond(0x2009, tid)
                 } else if (!liveViewReady) {
                     respond(0x2019, tid)
@@ -199,6 +241,10 @@ class FakeSonyCamera(
                 }
             }
             0x9209 -> {
+                settling?.let { (p, v, left) ->
+                    if (left <= 1) p.current = v
+                    settling = if (left <= 1) null else Triple(p, v, left - 1)
+                }
                 sendData(code, tid, allPropsPayload())
                 respond(OK, tid)
             }
@@ -223,13 +269,18 @@ class FakeSonyCamera(
                     priorityMode = readValue(payload)
                     return respond(OK, tid)
                 }
+                if (prop in dialControlled && priorityMode != 1L) return respond(0x200F, tid)
                 val p = props[prop]
                 if (!absoluteSetSupported || p == null) return respond(0x2005, tid)
                 val raw = readValue(payload)
                 val size = payload.size
                 val value = if (p.dataType == 0x0003 && size == 2) raw.toShort().toLong() else raw
                 if (value !in p.values) return respond(0x2006, tid)
-                p.current = value
+                if (settleReads > 0) {
+                    settling = Triple(p, value, settleReads)
+                } else {
+                    p.current = value
+                }
                 respond(OK, tid)
             }
             0x9207 -> {

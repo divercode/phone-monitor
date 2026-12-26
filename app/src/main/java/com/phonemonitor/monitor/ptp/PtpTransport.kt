@@ -19,6 +19,9 @@ class PtpResponse(
 /** 给数据阶段提供缓冲区：参数是需要的字节数，返回容量不小于它的数组 */
 typealias DataBufferProvider = (Int) -> ByteArray
 
+/** 边收边处理数据阶段（缓冲, 偏移, 长度），用于照片这类放不进内存的大对象 */
+typealias DataSink = (ByteArray, Int, Int) -> Unit
+
 /** USB bulk 收发抽象：真机用 [UsbBulkPipe]，单测用模拟相机 */
 interface BulkPipe {
     val inPacketSize: Int
@@ -75,6 +78,7 @@ class PtpTransport(private val pipe: BulkPipe) {
         dataOut: ByteArray? = null,
         timeoutMs: Int = TIMEOUT_MS,
         dataBuffer: DataBufferProvider? = null,
+        dataSink: DataSink? = null,
     ): PtpResponse {
         val tid = ++transactionId
         writeCommand(code, params, tid)
@@ -83,7 +87,7 @@ class PtpTransport(private val pipe: BulkPipe) {
         var data: ByteArray? = null
         var dataLength = 0
         repeat(MAX_CONTAINERS_PER_TRANSACTION) {
-            val container = readContainer(timeoutMs, dataBuffer, tid)
+            val container = readContainer(timeoutMs, dataBuffer, tid, dataSink)
             when (container.type) {
                 TYPE_DATA -> {
                     // 事务 ID 对不上的是上一个（超时放弃的）事务迟到的数据，丢弃继续读
@@ -150,6 +154,7 @@ class PtpTransport(private val pipe: BulkPipe) {
         timeoutMs: Int,
         dataBuffer: DataBufferProvider?,
         expectedTid: Int,
+        dataSink: DataSink? = null,
     ): Container {
         // 第一段：至少要拿到 12 字节容器头
         var n: Int
@@ -174,9 +179,15 @@ class PtpTransport(private val pipe: BulkPipe) {
         val code = bb.short.toInt() and 0xFFFF
         val tid = bb.int
         check(n >= HEADER) { "PTP 容器头不完整（$n 字节）" }
-        check(length >= HEADER.toLong() && length <= MAX_CONTAINER) { "PTP 容器长度非法: $length" }
+        val streaming = type == TYPE_DATA && dataSink != null && tid == expectedTid
+        val limit = if (streaming) MAX_STREAMED else MAX_CONTAINER
+        check(length >= HEADER.toLong() && length <= limit) { "PTP 容器长度非法: $length" }
 
         val payloadSize = (length - HEADER).toInt()
+        if (streaming) {
+            streamPayload(n, payloadSize, timeoutMs, dataSink!!)
+            return Container(type, code, tid, ByteArray(0), payloadSize, IntArray(0))
+        }
         // 数据容器优先用调用方的复用缓冲（实时取景每帧 ~150KB，避免反复分配）；
         // 别的事务的迟到数据读进临时数组丢弃，不能覆盖调用方的缓冲
         val payload = if (type == TYPE_DATA && dataBuffer != null && tid == expectedTid) {
@@ -216,6 +227,22 @@ class PtpTransport(private val pipe: BulkPipe) {
         return Container(type, code, tid, payload, payloadSize, params)
     }
 
+    /** [first] = scratch 里已读到的字节数（含容器头） */
+    private fun streamPayload(first: Int, payloadSize: Int, timeoutMs: Int, sink: DataSink) {
+        var got = minOf(first - HEADER, payloadSize)
+        if (got > 0) sink(scratch, HEADER, got)
+        if (first - HEADER > payloadSize) pending = scratch.copyOfRange(HEADER + payloadSize, first)
+        while (got < payloadSize) {
+            val remaining = payloadSize - got
+            val read = pipe.read(scratch, 0, minOf(CHUNK, roundUpToPacket(remaining)), timeoutMs)
+            check(read > 0) { "USB 读取失败（需要 $payloadSize 字节，已读 $got，返回 $read）" }
+            val take = minOf(read, remaining)
+            sink(scratch, 0, take)
+            if (read > take) pending = scratch.copyOfRange(take, read)
+            got += take
+        }
+    }
+
     private fun roundUpToPacket(size: Int): Int = ((size + inPacket - 1) / inPacket) * inPacket
 
     private class Container(
@@ -234,6 +261,7 @@ class PtpTransport(private val pipe: BulkPipe) {
         /** 单次 bulkTransfer 上限（Android 9 以前超过 16384 会被截断）；是 512/1024 的整数倍 */
         private const val CHUNK = 16384
         private const val MAX_CONTAINER = 64L * 1024 * 1024
+        private const val MAX_STREAMED = 512L * 1024 * 1024
         private const val MAX_CONTAINERS_PER_TRANSACTION = 6
         private const val TYPE_COMMAND = 1
         private const val TYPE_DATA = 2

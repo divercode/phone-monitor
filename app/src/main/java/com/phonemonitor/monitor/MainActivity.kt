@@ -42,6 +42,8 @@ import com.phonemonitor.monitor.lut.LutStore
 import com.phonemonitor.monitor.ptp.CameraCommand
 import com.phonemonitor.monitor.ptp.CameraControl
 import com.phonemonitor.monitor.ptp.CameraState
+import com.phonemonitor.monitor.photo.PhotoImporter
+import com.phonemonitor.monitor.ptp.PhotoListener
 import com.phonemonitor.monitor.ptp.PtpFrameSource
 import com.phonemonitor.monitor.ptp.PtpProbe
 import com.phonemonitor.monitor.ptp.SonyProps
@@ -57,6 +59,7 @@ import com.phonemonitor.monitor.ui.WaveformView
 import com.phonemonitor.monitor.uvc.FrameSource
 import com.phonemonitor.monitor.uvc.UvcCameraSource
 import java.util.Locale
+import java.io.File
 
 /**
  * 主界面：全屏监看 + LUT + 峰值/斑马/网格/伪色 + 直方图/波形/矢量示波器。
@@ -105,6 +108,15 @@ class MainActivity : AppCompatActivity() {
     private var currentLut: Lut3D? = null
 
     private var sourceStarted = false
+
+    private lateinit var photoImporter: PhotoImporter
+    private val photoListener = object : PhotoListener {
+        override val photoImportEnabled: Boolean get() = settings.photoImport
+        override val photoInbox: File get() = photoImporter.inbox
+
+        override fun onPhotoReceived(file: File, name: String) =
+            photoImporter.submit(file, name, photoLook())
+    }
 
     @Volatile
     private var destroyed = false
@@ -192,6 +204,11 @@ class MainActivity : AppCompatActivity() {
         if (isSonyPtpAttach(intent)) settings.inputSource = MonitorSettings.SOURCE_PTP
         lutStore = LutStore(this)
         currentLut = lutStore.selectedName?.let { lutStore.load(it) }
+
+        photoImporter = PhotoImporter(this) { message ->
+            runOnUiThread { if (!destroyed) toast(message) }
+        }
+        photoImporter.resumePending(photoLook())
 
         source = createSource()
         bindCameraControl()
@@ -301,6 +318,7 @@ class MainActivity : AppCompatActivity() {
         (source as? CameraControl)?.cameraStateListener = null
         source.release()
         scopeProcessor.release()
+        photoImporter.release()
         super.onDestroy()
     }
 
@@ -308,11 +326,22 @@ class MainActivity : AppCompatActivity() {
 
     private fun createSource(): FrameSource =
         when (settings.inputSource) {
-            MonitorSettings.SOURCE_PTP -> PtpFrameSource(applicationContext)
+            MonitorSettings.SOURCE_PTP ->
+                PtpFrameSource(applicationContext).also {
+                    it.photoListener = photoListener
+                    it.qualityMode = settings.liveViewQuality
+                }
             MonitorSettings.SOURCE_SYSTEM_CAMERA ->
                 SystemCameraSource(applicationContext, settings.cameraFullFrame)
             else -> UvcCameraSource(this)
         }
+
+    /** 导入照片要套的 LUT：与监看画面一致；监看没开 LUT 或关了「另存」时为 null */
+    private fun photoLook(): PhotoImporter.Look? {
+        if (!settings.photoLut || !settings.lutEnabled) return null
+        val lut = currentLut ?: return null
+        return PhotoImporter.Look(lut, lutStore.selectedName ?: "LUT")
+    }
 
     /** 切换输入源；系统相机先检查 CAMERA 权限 */
     private fun selectInputSource(choice: Int) {
@@ -1129,6 +1158,21 @@ class MainActivity : AppCompatActivity() {
         container.addView(sectionTitle(R.string.section_ptp))
         addSwitch(container, R.string.switch_touch_focus, settings.touchFocus) {
             settings.touchFocus = it
+        }
+        val qualityLabels = arrayOf(
+            getString(R.string.quality_auto),
+            getString(R.string.quality_high),
+            getString(R.string.quality_standard),
+        )
+        addChoiceRow(container, R.string.choice_live_view_quality, qualityLabels, settings.liveViewQuality) {
+            settings.liveViewQuality = it
+            (source as? PtpFrameSource)?.qualityMode = it
+        }
+        addSwitch(container, R.string.switch_photo_import, settings.photoImport) {
+            settings.photoImport = it
+        }
+        addSwitch(container, R.string.switch_photo_lut, settings.photoLut) {
+            settings.photoLut = it
         }
         addActionRow(container, R.string.btn_ptp_probe) { runPtpProbe() }
 

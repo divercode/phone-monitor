@@ -149,10 +149,10 @@ class SonyPtpSession internal constructor(
 
         if (!sdioConnect(3, log)) return false
 
-        // 让相机听从电脑而不是机身拨盘（libgphoto2 同样在 phase3 后写 0xD25A=1）。
-        // 不支持的机型会拒绝，不影响取景，只记日志
-        val priority = setPropValue(PROP_PRIORITY_MODE, 1, SonyProps.DTC_INT8)
-        log("设置 PC 优先模式(0xD25A=1) 响应=0x${hex(priority)}（${responseHint(priority)}）")
+        // 必须听机身：写 1（电脑优先）后，机身上的模式拨盘和照片/视频切换都会失效，拔线才恢复。
+        // 需要电脑优先才能改的参数由 SonyCameraController 临时切换，改完切回
+        val priority = setPcPriority(false)
+        log("设置机身拨盘优先(0xD25A=0) 响应=0x${hex(priority)}（${responseHint(priority)}）")
         return true
     }
 
@@ -164,6 +164,10 @@ class SonyPtpSession internal constructor(
     /** 旧版（v2）协议：属性可写判断规则不同 */
     val legacyProtocol: Boolean get() = protocolVersion != 0 && protocolVersion < PROTOCOL_V3
 
+    /** 0xD25A：false = 听机身拨盘（平时），true = 听电脑。返回响应码；不支持的机型会拒绝 */
+    fun setPcPriority(enabled: Boolean): Int =
+        setPropValue(PROP_PRIORITY_MODE, if (enabled) 1 else 0, SonyProps.DTC_INT8)
+
     private fun sdioConnect(phase: Int, log: (String) -> Unit): Boolean {
         val resp = transport.transaction(SDIO_CONNECT, intArrayOf(phase, 0, 0))
         log("SDIO_Connect phase$phase 响应=0x${hex(resp.code)}（${responseHint(resp.code)}）")
@@ -172,10 +176,6 @@ class SonyPtpSession internal constructor(
         }
         return resp.code == RESPONSE_OK
     }
-
-    /** 读 0xD221 LIVE_VIEW_STATUS，返回（响应码, 原始数据） */
-    fun liveViewStatus(): PtpResponse =
-        transport.transaction(OP_GET_DEVICE_PROP_VALUE, intArrayOf(PROP_LIVE_VIEW_STATUS))
 
     /**
      * 取一帧实时取景对象。返回的 [PtpResponse.data] 用 [SonyLiveView.locateJpeg] 解析；
@@ -189,13 +189,35 @@ class SonyPtpSession internal constructor(
             dataBuffer = dataBuffer,
         )
 
-    /** SDIO_GetAllExtDevicePropInfo：读全部属性（ISO/快门/光圈/录制状态等） */
+    /**
+     * SDIO_GetAllExtDevicePropInfo：读全部属性（ISO/快门/光圈/录制状态/0xD221 取景状态等）。
+     *
+     * 索尼私有属性只能从这里读。**不要用标准的 GetDevicePropValue(0x1015)**：A7M4 不回错误码，
+     * 而是直接 STALL bulk 端点，之后同一会话的所有命令都会写入失败（真机确认）。
+     */
     fun getAllProps(): Map<Int, SonyProp>? {
         val resp = transport.transaction(SDIO_GET_ALL_EXT_DEVICE_PROP_INFO)
         val data = resp.data ?: return null
         if (resp.code != RESPONSE_OK) return null
         return SonyProps.parseAll(data, resp.dataLength, legacyProtocol)
     }
+
+    /** 刚拍的照片的信息；相机还没准备好时返回 null。只能在 0xD215 就绪后调用 */
+    fun capturedInfo(): CapturedInfo? {
+        val resp = transport.transaction(OP_GET_OBJECT_INFO, intArrayOf(HANDLE_CAPTURED))
+        val data = resp.data ?: return null
+        if (resp.code != RESPONSE_OK) return null
+        return parseObjectInfo(data, resp.dataLength)
+    }
+
+    /** 下载刚拍的照片，边收边交给 [sink] */
+    fun downloadCaptured(sink: DataSink): PtpResponse =
+        transport.transaction(
+            OP_GET_OBJECT,
+            intArrayOf(HANDLE_CAPTURED),
+            timeoutMs = PHOTO_TIMEOUT_MS,
+            dataSink = sink,
+        )
 
     /** SDIO_SetExtDevicePropValue（0x9205）：按属性的数据类型写入绝对值，返回响应码 */
     fun setPropValue(code: Int, value: Long, dataType: Int): Int =
@@ -240,6 +262,18 @@ class SonyPtpSession internal constructor(
             return Event(code, IntArray(count) { bb.int })
         }
 
+        /** 解析 PTP ObjectInfo：格式在 4、大小在 8、文件名（长度 + UTF-16LE）在 52；格式为 0 = 还没就绪 */
+        fun parseObjectInfo(data: ByteArray, length: Int = data.size): CapturedInfo? {
+            if (length < 53) return null
+            val bb = java.nio.ByteBuffer.wrap(data, 0, length).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            val format = bb.getShort(4).toInt() and 0xFFFF
+            if (format == 0) return null
+            val size = bb.getInt(8).toLong() and 0xFFFFFFFFL
+            val chars = minOf(data[52].toInt() and 0xFF, (length - 53) / 2)
+            val name = String(CharArray(chars) { bb.getChar(53 + it * 2) }).trimEnd('\u0000')
+            return CapturedInfo(format, size, name)
+        }
+
         const val RESPONSE_OK = 0x2001
         private const val RESPONSE_DEVICE_BUSY = 0x2019
         private const val RESPONSE_SESSION_ALREADY_OPEN = 0x201E
@@ -247,8 +281,8 @@ class SonyPtpSession internal constructor(
         private const val OP_GET_DEVICE_INFO = 0x1001
         private const val OP_OPEN_SESSION = 0x1002
         private const val OP_CLOSE_SESSION = 0x1003
+        private const val OP_GET_OBJECT_INFO = 0x1008
         private const val OP_GET_OBJECT = 0x1009
-        private const val OP_GET_DEVICE_PROP_VALUE = 0x1015
 
         private const val SDIO_CONNECT = 0x9201
         private const val SDIO_GET_EXT_DEVICE_INFO = 0x9202
@@ -265,6 +299,10 @@ class SonyPtpSession internal constructor(
 
         /** 实时取景图像的固定对象句柄 */
         private const val HANDLE_LIVE_VIEW = 0xFFFFC002.toInt()
+
+        /** 刚拍的照片的固定对象句柄 */
+        private const val HANDLE_CAPTURED = 0xFFFFC001.toInt()
+        private const val PHOTO_TIMEOUT_MS = 10_000
         private const val LIVE_VIEW_TIMEOUT_MS = 2500
         private const val SESSION_ID = 1
 

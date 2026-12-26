@@ -53,6 +53,16 @@ object SonyProps {
     const val ISO = 0xD21E
     const val LIVE_VIEW_STATUS = 0xD221
 
+    /** 取景图像质量：1 = 标准，2 = 高 */
+    const val LIVE_VIEW_QUALITY = 0xD26A
+
+    /** 相机内存里待取的照片：> 0x8000 = 有照片可取 */
+    const val OBJECT_IN_MEMORY = 0xD215
+
+    /** 照片保存位置：1 = 电脑，0x10 = 相机，0x11 = 电脑 + 相机 */
+    const val STILL_DESTINATION = 0xD222
+    const val DESTINATION_BOTH = 0x11L
+
     // 控制项（SDIO_ControlDevice 0x9207）
     const val CONTROL_HALF_PRESS = 0xD2C1
     const val CONTROL_MOVIE_REC = 0xD2C8
