@@ -11,10 +11,15 @@
 （电脑遥控模式，可拿 S-Log3）、手机系统相机（测试用）。之后统一走 GLES2 渲染，提供 LUT、
 峰值、斑马、网格、伪色、波形、矢量、直方图。Kotlin，UI 全部用代码构建，无 XML 布局。
 
-## 2. 当前状态（2026-12-27）
+## 2. 当前状态（2026-12-28）
 
 - 远端：<https://github.com/divercode/phone-monitor>（public）
-- `main` = v1.0.0（首个正式版：PTP 真机跑通、拍照导入套 LUT、画质选项）。
+- `main` = v1.0.1（v1.0.0 首个正式版 + 本文件更新；代码同 v1.0.0）。PR #1（v0.12 曝光工具/相机控制）、
+  PR #2（v0.13 照片导入）都已合并，`feat/v0.12-*`、`feat/v0.13-*` 两个远程分支已无未合并内容。
+- 发布：GitHub Release `v1.0.0`（正式包 `PhoneMonitor-v1.0.0.apk`，手动发布）；`apk-latest` 是 CI 每次
+  构建自动覆盖的测试包（`app-debug.apk`）。发正式版要手动打 tag + 建 Release，CI 不会做。
+- 新增模块（v0.13）：`ptp/PhotoReceiver`（拍照后从 0xFFFFC001 收照片）、`photo/`（`PhotoImporter`
+  写相册 PhoneMonitor、`LutApplier` CPU 套 LUT、`JpegExif` 搬 EXIF）、`ptp/LiveViewQuality`（0xD26A 画质）。
 - 真机已验证：A7M4 直连 REDMI K90 Ultra（Android 17）取景、照片导入、画质切换、照片→视频拨档；
   vivo V2507A 直连识别不到相机（原因未定），经扩展坞可取景。
 - **未验证**：UVC 采集卡、实际总延迟、改 ISO/快门/白平衡、RAW/HEIF/连拍导入、自动降画质。
@@ -24,6 +29,9 @@
 - **不要用标准 GetDevicePropValue(0x1015)**：相机不回错误码而是 STALL 端点，之后全部「USB 写入失败」。
   索尼属性一律从 0x9209 读。
 - **0xD25A 平时必须为 0**（听机身）。写 1（听电脑）会让照片/视频切换和模式拨盘失效，只能临时切换。
+  v0.12.4 照 libgphoto2 在握手后写 1，v0.13.2 已改成握手后写 0（`SonyPtpSession.setPcPriority(false)`），
+  需要电脑优先才能改的参数由 `SonyCameraController` 临时切到 1、改完切回。**不要再照 libgphoto2 改回去。**
+- 改光圈这类要等镜头动作的参数，写完不能马上读回（60ms 太早会误判没生效、多发一次步进）。
 - 0xD215 没到 0x8000 以上时不能读 0xFFFFC001；拍完照相机可能 6 秒以上不出取景，不是断流。
 - vivo「相册」会弹窗申请访问相机，要点取消；vivo 会过滤应用日志，查 PTP 优先用小米手机。
 
@@ -67,15 +75,21 @@ git 和 Python 没有打包，新机器需要自己装。
 - **adb push 到含中文的手机路径会失败**（报 "Is a directory"），手机上的目录和文件名请用 ASCII。
 - 本机 git 没配置身份时，提交用：
   `git -c user.name="PhoneMonitor Builder" -c user.email="noreply@users.noreply.github.com" commit ...`
-- 推送（SSH 密钥在 `.tools/keys/`，已在 .gitignore 中，**不要提交**）：
+- 拉取/推送（SSH 密钥在 `.tools/keys/`，已在 .gitignore 中，**不要提交**）。新克隆的仓库先配一次，
+  之后直接 `git pull` / `git push`：
   ```bash
-  GIT_SSH_COMMAND="ssh -i .tools/keys/phonemonitor_ed25519 -o UserKnownHostsFile=.tools/keys/known_hosts -o IdentitiesOnly=yes" \
-    git push git@github.com:divercode/phone-monitor.git HEAD:refs/heads/<分支>
+  git remote add origin git@github.com:divercode/phone-monitor.git
+  git config core.sshCommand "ssh -i .tools/keys/phonemonitor_ed25519 -o UserKnownHostsFile=.tools/keys/known_hosts -o IdentitiesOnly=yes"
+  git fetch origin && git branch -u origin/main main
   ```
-  本地仓库没有配置 remote，可以 `git remote add origin git@github.com:divercode/phone-monitor.git`。
+- CI 只在 **push 到 main** 和 **PR** 时运行；只推功能分支不会触发，`wait_actions.py` 会等不到。
+  所以改动走「分支 → 推送 → 开 PR → 等 CI 绿 → 合并」。
 - 等 CI：`python .tools/wait_actions.py <sha> 900`（约 2 分钟）。
 
-## 5. 真机调试（vivo 手机的坑）
+## 5. 真机调试（手机的坑）
+
+- 现有两台测试机：**REDMI K90 Ultra**（Android 17，A7M4 直连 PTP 正常，查 PTP 日志首选）和
+  **vivo V2507A**（直连识别不到相机，原因未定，经扩展坞可以取景；会过滤应用日志）。下面多数是 vivo 的坑。
 
 - 用无线调试：手机「开发者选项 → 无线调试」，`adb pair IP:端口 配对码`，之后用 `adb mdns services`
   查端口再 `adb connect`。**手机锁屏后连接会断**，调试期间请让用户保持亮屏。
